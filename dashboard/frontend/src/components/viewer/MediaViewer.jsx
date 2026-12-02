@@ -33,7 +33,7 @@ function TypeBadge({ isVideo }) {
     <span className={`inline-flex items-center gap-1 text-[9px] font-black uppercase tracking-[0.12em]
                       px-2 py-1 rounded-full ${
       isVideo
-        ? 'bg-blue-500/20 text-blue-300 border border-blue-500/30'
+        ? 'bg-white/15 text-white border border-white/25'
         : 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
     }`}>
       {isVideo ? <Film size={8} /> : <ImageIcon size={8} />}
@@ -54,7 +54,7 @@ function SuggestedCard({ item, onClick }) {
                       ring-1 ring-white/5 group-hover:ring-white/20 transition-all duration-200">
         {!imgErr ? (
           <img
-            src={api.thumbUrl(item.message_id)}
+            src={item.thumb_url || api.thumbUrl(item)}
             alt={item.ai_title || item.file_name}
             className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
             loading="lazy"
@@ -97,10 +97,11 @@ export default function MediaViewer() {
   const touchStartX = useRef(null)
 
   const [copied,     setCopied]     = useState(false)
-  const [imgZoomed,  setImgZoomed]  = useState(false)
-  const [mediaError, setMediaError] = useState(false)
-  const [retryKey,   setRetryKey]   = useState(0)
-  const [muted,      setMuted]      = useState(false)
+  const [imgZoomed,      setImgZoomed]      = useState(false)
+  const [mediaError,     setMediaError]     = useState(false)
+  const [retryKey,       setRetryKey]       = useState(0)
+  const [muted,          setMuted]          = useState(false)
+  const [videoBuffering, setVideoBuffering] = useState(false)
 
   const item    = viewerOpen && viewerIndex >= 0 ? items[viewerIndex] : null
   const hasPrev = viewerIndex > 0
@@ -116,12 +117,13 @@ export default function MediaViewer() {
     setCopied(false)
     setMediaError(false)
     setRetryKey(0)
+    setVideoBuffering(false)
 
     // preload adjacent thumbnails
     ;[viewerIndex - 1, viewerIndex + 1].forEach((i) => {
       if (i >= 0 && i < items.length) {
         const img = new window.Image()
-        img.src = api.thumbUrl(items[i].message_id)
+        img.src = items[i].thumb_url || api.thumbUrl(items[i])
       }
     })
   }, [viewerIndex, items])
@@ -272,7 +274,7 @@ export default function MediaViewer() {
               {/* Ambient glow behind media */}
               <div className="absolute inset-0 pointer-events-none">
                 <div className={`absolute inset-0 opacity-20 blur-3xl scale-110
-                                 ${isVideo ? 'bg-blue-900' : 'bg-rose-900'}`} />
+                                 bg-zinc-900`} />
               </div>
 
               {/* ── Error state ── */}
@@ -300,17 +302,29 @@ export default function MediaViewer() {
               /* ── Video ── */
               ) : isVideo ? (
                 <div className="relative w-full h-full flex items-center justify-center">
+                  {videoBuffering && (
+                    <div className="absolute inset-0 flex items-center justify-center z-10 pointer-events-none">
+                      <div className="w-12 h-12 rounded-full bg-black/60 flex items-center justify-center border border-white/10 backdrop-blur-sm">
+                        <div className="w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin" />
+                      </div>
+                    </div>
+                  )}
                   <video
                     key={`${item.message_id}-${retryKey}`}
                     ref={videoRef}
                     src={api.fileUrl(item.message_id)}
-                    poster={api.thumbUrl(item.message_id)}
+                    poster={item.thumb_url || api.thumbUrl(item)}
                     controls
+                    autoPlay
                     playsInline
-                    preload="metadata"
+                    preload="auto"
                     muted={muted}
                     className="w-full h-full object-contain"
                     style={{ maxHeight: '80vh' }}
+                    onLoadStart={() => setVideoBuffering(true)}
+                    onCanPlay={() => setVideoBuffering(false)}
+                    onPlaying={() => setVideoBuffering(false)}
+                    onWaiting={() => setVideoBuffering(true)}
                     onError={handleVideoError}
                   />
                 </div>
@@ -330,8 +344,9 @@ export default function MediaViewer() {
                                 ${imgZoomed ? 'scale-150 cursor-zoom-out' : 'scale-100'}`}
                     style={{ maxHeight: '80vh' }}
                     onError={(e) => {
-                      if (e.target.src !== api.thumbUrl(item.message_id)) {
-                        e.target.src = api.thumbUrl(item.message_id)
+                      const fallback = item.thumb_url || api.thumbUrl(item)
+                      if (e.target.src !== fallback) {
+                        e.target.src = fallback
                       } else {
                         setMediaError(true)
                         addToast('Image failed to load', 'error')

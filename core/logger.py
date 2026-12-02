@@ -101,14 +101,26 @@ class SuppressStdoutSpam:
         self.original_stdout = original_stdout
 
     def write(self, text):
+        if not self.original_stdout:
+            return
         if "socket.send() raised exception." in text:
             return
-        self.original_stdout.write(text)
+        try:
+            self.original_stdout.write(text)
+        except Exception:
+            pass
 
     def flush(self):
-        self.original_stdout.flush()
+        if not self.original_stdout:
+            return
+        try:
+            self.original_stdout.flush()
+        except Exception:
+            pass
 
     def __getattr__(self, attr):
+        if not self.original_stdout:
+            return lambda *args, **kwargs: None
         return getattr(self.original_stdout, attr)
 
 

@@ -10,6 +10,7 @@ import time
 import sys
 import signal
 import asyncio
+from contextlib import suppress
 import logging
 import subprocess
 import shutil
@@ -75,9 +76,9 @@ def _is_process_running(pid: int) -> bool:
         except OSError:
             return False
 
-def _check_single_instance() -> bool:
-    """Ensure only one instance of the bot runs at a time"""
-    pid_file = os.path.join(os.getcwd(), "data", "afterdark.pid")
+def _check_single_instance(instance_name: str = "afterdark") -> bool:
+    """Ensure only one instance of the named service runs at a time"""
+    pid_file = os.path.join(os.getcwd(), "data", f"{instance_name}.pid")
     os.makedirs(os.path.dirname(pid_file), exist_ok=True)
     
     current_pid = _get_running_pid()
@@ -97,44 +98,71 @@ def _check_single_instance() -> bool:
     if existing_pid and existing_pid != current_pid:
         if _is_process_running(existing_pid):
             logger.error("=" * 60)
-            logger.error("  [MULTIPLE INSTANCE DETECTED]")
+            logger.error(f"  [MULTIPLE INSTANCE DETECTED: {instance_name.upper()}]")
             logger.error("=" * 60)
             logger.error(f"  Current PID:    {current_pid}")
             logger.error(f"  Running PID:    {existing_pid}")
             logger.error(f"  System:         {system_info}")
             logger.error(f"  Time:            {current_time}")
             logger.info("-" * 60)
-            logger.error("  Another instance of AfterDark is already running!")
+            logger.error(f"  Another instance of {instance_name} is already running!")
             logger.error("  Please stop the existing instance first:")
             logger.error(f"     Windows: Taskkill //PID {existing_pid} //F")
             logger.error(f"     Linux:   kill -9 {existing_pid}")
             logger.error("=" * 60)
             return False
         else:
-            logger.warning(f"Stale PID file found (PID: {existing_pid}), cleaning up...")
+            logger.warning(f"Stale PID file found for {instance_name} (PID: {existing_pid}), cleaning up...")
             try:
                 os.remove(pid_file)
             except:
                 pass
     
     # Acquire lock by writing current PID
-    lock_file = os.path.join(os.getcwd(), "data", "afterdark.lock")
+    lock_file = os.path.join(os.getcwd(), "data", f"{instance_name}.lock")
     try:
         with open(pid_file, 'w') as f:
             f.write(str(current_pid))
         with open(lock_file, 'w') as f:
             f.write(str(current_pid))
         
+        atexit.register(lambda: _release_single_instance(instance_name))
         return True
         
     except Exception as e:
         logger.critical("=" * 60)
-        logger.critical("  [FAILED TO ACQUIRE LOCK]")
+        logger.critical(f"  [FAILED TO ACQUIRE LOCK: {instance_name.upper()}]")
         logger.critical("=" * 60)
         logger.critical(f"  Error: {e}")
         logger.critical("  Please check file permissions")
         logger.critical("=" * 60)
         return False
+
+
+def _release_single_instance(instance_name: str = "afterdark") -> None:
+    """Release single instance PID and lock files only if owned by this process."""
+    try:
+        pid_file = os.path.join(os.getcwd(), "data", f"{instance_name}.pid")
+        lock_file = os.path.join(os.getcwd(), "data", f"{instance_name}.lock")
+        current_pid = os.getpid()
+        if os.path.exists(pid_file):
+            try:
+                with open(pid_file, "r") as f:
+                    file_pid = int(f.read().strip())
+                if file_pid == current_pid:
+                    os.remove(pid_file)
+            except Exception:
+                pass
+        if os.path.exists(lock_file):
+            try:
+                with open(lock_file, "r") as f:
+                    file_pid = int(f.read().strip())
+                if file_pid == current_pid:
+                    os.remove(lock_file)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 # ==================== TWA BOOTSTRAP ====================
@@ -279,6 +307,115 @@ def _build_commands_menu_button_payload() -> dict[str, str]:
     return {"type": "commands"}
 
 
+_last_notified_public_url: str | None = None
+
+
+def _resolve_notify_chat_ids(root_dir: Path) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+
+    for item in os.getenv("TWA_NOTIFY_CHAT_IDS", "").split(","):
+        candidate = item.strip()
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            result.append(candidate)
+
+    for candidate in _resolve_menu_chat_ids(root_dir):
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            result.append(candidate)
+
+    if not result:
+        for uid in history_db.get_known_user_ids(limit=25):
+            candidate = str(uid)
+            if candidate not in seen:
+                seen.add(candidate)
+                result.append(candidate)
+
+    return result
+
+
+def _notify_bot_website_url(root_dir: Path, public_url: str, twa_port: int = 5000) -> None:
+    """Always send the live website URL to Telegram bot users once the server & tunnel are ready."""
+    global _last_notified_public_url
+    if not _is_true(os.getenv("TWA_NOTIFY_URL_ON_START", "1")):
+        return
+    if not BOT_TOKEN:
+        return
+
+    clean_url = public_url.strip().rstrip("/") + "/"
+    if not clean_url.startswith(("https://", "http://")):
+        return
+    if _last_notified_public_url == clean_url:
+        return
+
+    # Wait for local dashboard first, then give public HTTPS edge up to 12s to propagate before sending
+    local_health = f"http://127.0.0.1:{twa_port}/api/health"
+    local_ready = False
+    local_deadline = time.time() + 10.0
+    while time.time() < local_deadline:
+        if _check_health_url(local_health, timeout=2):
+            local_ready = True
+            break
+        time.sleep(0.5)
+
+    if clean_url.startswith("https://"):
+        tunnel_ready = False
+        tunnel_deadline = time.time() + 12.0
+        public_health = clean_url.rstrip("/") + "/api/health"
+        while time.time() < tunnel_deadline:
+            if _check_health_url(public_health, timeout=4):
+                tunnel_ready = True
+                break
+            time.sleep(2.0)
+        if not tunnel_ready and not local_ready:
+            logger.warning(f"Neither local dashboard nor tunnel URL is reachable ({clean_url}); skipping Telegram notification.")
+            return
+        if not tunnel_ready:
+            logger.info(f"Local dashboard is healthy; sending live tunnel button to Telegram despite local DNS delay ({clean_url}).")
+
+    chat_ids = [
+        cid for cid in _resolve_notify_chat_ids(root_dir)
+        if os.getenv("TWA_NOTIFY_CHAT_IDS", "").strip() or str(cid).lstrip("+").isdigit()
+    ]
+    if not chat_ids:
+        logger.info(f"Live website URL ready (no Telegram chat IDs recorded yet): {clean_url}")
+        return
+
+    text = (
+        "✅ **AfterDark Website is Live!**\n\n"
+        "Tap a button below to open the Mini App or launch in your browser."
+    )
+    reply_markup = None
+    if clean_url.startswith("https://"):
+        reply_markup = json.dumps({
+            "inline_keyboard": [
+                [{"text": "🚀 Open AfterDark", "web_app": {"url": clean_url}}],
+                [{"text": "🌐 Open in Browser", "url": clean_url}],
+            ]
+        })
+
+    sent = 0
+    for chat_id in chat_ids:
+        payload: dict[str, str] = {
+            "chat_id": str(chat_id),
+            "text": text,
+            "parse_mode": "Markdown",
+            "disable_web_page_preview": "true",
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        try:
+            _telegram_api_post("sendMessage", payload)
+            sent += 1
+        except Exception as e:
+            logger.debug(f"Failed to send live website URL to chat_id={chat_id}: {e}")
+
+    if sent > 0:
+        _last_notified_public_url = clean_url
+        logger.info(f"✅ Displayed live website URL on Telegram ({sent}/{len(chat_ids)} chat(s)): {clean_url}")
+
+
 def _sync_menu_buttons(root_dir: Path, public_url: str) -> None:
     """Clear persistent Mini App menu buttons so /gallery is the primary launcher."""
     if not _is_true(os.getenv("TWA_MENU_SYNC_AUTOSTART", "1")):
@@ -343,7 +480,9 @@ def _is_public_url_healthy(public_url: str) -> bool:
 
     health_url = normalized + "/api/health"
     try:
-        with urllib.request.urlopen(health_url, timeout=8) as response:
+        import ssl
+        ctx = ssl._create_unverified_context()
+        with urllib.request.urlopen(health_url, timeout=8, context=ctx) as response:
             if response.status != 200:
                 return False
             payload = json.loads(response.read().decode("utf-8"))
@@ -354,11 +493,25 @@ def _is_public_url_healthy(public_url: str) -> bool:
 
 def _check_health_url(health_url: str, timeout: int = 8) -> bool:
     try:
-        with urllib.request.urlopen(health_url, timeout=timeout) as response:
-            if response.status != 200:
-                return False
-            payload = json.loads(response.read().decode("utf-8"))
-        return bool(payload.get("ok"))
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "application/json",
+        }
+        req = urllib.request.Request(health_url, headers=headers)
+        if health_url.startswith("https://"):
+            import ssl
+            ctx = ssl._create_unverified_context()
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as response:
+                if response.status != 200:
+                    return False
+                payload = json.loads(response.read().decode("utf-8"))
+            return bool(payload.get("ok"))
+        else:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                if response.status != 200:
+                    return False
+                payload = json.loads(response.read().decode("utf-8"))
+            return bool(payload.get("ok"))
     except Exception:
         return False
 
@@ -369,11 +522,11 @@ def _probe_tunnel_health(public_url: str, twa_port: int) -> bool:
         return False
 
     public_health_url = normalized + "/api/health"
-    if _check_health_url(public_health_url, timeout=10):
+    if _check_health_url(public_health_url, timeout=12):
         return True
 
     local_health_url = f"http://127.0.0.1:{twa_port}/api/health"
-    return _check_health_url(local_health_url, timeout=3)
+    return _check_health_url(local_health_url, timeout=5)
 
 
 def _wait_for_public_url_health(public_url: str, timeout_seconds: int) -> bool:
@@ -395,31 +548,36 @@ def _wait_for_public_url_health(public_url: str, timeout_seconds: int) -> bool:
     return False
 
 
-
-
-
 def _kill_port_process(port: int) -> bool:
+    """Find and kill any process listening on the specified port."""
     try:
         import subprocess, os, time
         killed_any = False
         if os.name == 'nt':
-            output = subprocess.check_output(f"netstat -ano | findstr :{port}", shell=True, text=True)
-            for line in output.strip().split('\n'):
-                if f":{port} " in line and "LISTENING" in line:
-                    parts = line.strip().split()
-                    if len(parts) > 4:
-                        pid = parts[-1]
-                        if pid.isdigit() and int(pid) > 0:
-                            logger.info(f"Force killing process {pid} occupying port {port}...")
-                            subprocess.run(f"taskkill //PID {pid} //F", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                            killed_any = True
+            cmd = f'netstat -ano | findstr :{port}'
+            try:
+                output = subprocess.check_output(cmd, shell=True, stderr=subprocess.STDOUT).decode()
+                pids_killed = set()
+                for line in output.splitlines():
+                    if 'LISTENING' in line:
+                        parts = line.strip().split()
+                        if len(parts) >= 5:
+                            pid = parts[-1]
+                            if pid.isdigit() and pid != '0' and pid not in pids_killed:
+                                subprocess.run(['taskkill', '/F', '/T', '/PID', pid], capture_output=True, check=False)
+                                pids_killed.add(pid)
+                                killed_any = True
+            except Exception:
+                pass
         else:
-            output = subprocess.check_output(f"lsof -i:{port} -t", shell=True, text=True)
-            for pid in output.strip().split('\n'):
-                if pid.isdigit() and int(pid) > 0:
-                    logger.info(f"Force killing process {pid} occupying port {port}...")
-                    os.kill(int(pid), 9)
-                    killed_any = True
+            try:
+                output = subprocess.check_output(f"lsof -i:{port} -t", shell=True, text=True)
+                for pid in output.strip().split('\n'):
+                    if pid.isdigit() and int(pid) > 0:
+                        os.kill(int(pid), 9)
+                        killed_any = True
+            except Exception:
+                pass
         if killed_any:
             time.sleep(1)
         return killed_any
@@ -427,29 +585,21 @@ def _kill_port_process(port: int) -> bool:
         logger.debug(f"Failed to kill process on port {port}: {e}")
         return False
 
-
-def _kill_port_process(port: int) -> None:
-    """Find and kill any process listening on the specified port (Windows only)."""
-    if os.name != 'nt':
-        return
+def _rotate_log_file(log_path: Path, max_bytes: int = 10 * 1024 * 1024, backup_count: int = 3) -> None:
+    """Rotate a log file if it exceeds max_bytes, keeping up to backup_count old files."""
     try:
-        # Get netstat output for the port
-        cmd = f'netstat -ano | findstr :{port}'
-        output = subprocess.check_output(cmd, shell=True, stderr=subprocess.STDOUT).decode()
-        
-        pids_killed = set()
-        for line in output.splitlines():
-            if 'LISTENING' in line:
-                parts = line.strip().split()
-                if len(parts) >= 5:
-                    pid = parts[-1]
-                    if pid not in pids_killed and pid != '0':
-                        logger.info(f"Cleaning up existing process on port {port} (PID: {pid})...")
-                        subprocess.run(['taskkill', '/F', '/T', '/PID', pid], capture_output=True, check=False)
-                        pids_killed.add(pid)
-    except Exception:
-        # Port is likely free or netstat found nothing
-        pass
+        if not log_path.exists() or log_path.stat().st_size <= max_bytes:
+            return
+        for idx in range(backup_count - 1, 0, -1):
+            src = log_path.with_name(f"{log_path.name}.{idx}")
+            dst = log_path.with_name(f"{log_path.name}.{idx + 1}")
+            if src.exists():
+                src.replace(dst)
+        if log_path.exists():
+            log_path.replace(log_path.with_name(f"{log_path.name}.1"))
+    except Exception as e:
+        logger.debug(f"Could not rotate log {log_path}: {e}")
+
 
 def _start_twa_stack() -> None:
     """Start the TWA FastAPI dashboard server. Localhost only — no tunnels."""
@@ -470,12 +620,18 @@ def _start_twa_stack() -> None:
         twa_port = "5000"
         twa_port_int = 5000
 
-    # If the port is already occupied, force-kill the old process and try again
+    # If the port is already occupied, check if it's an existing healthy AfterDark server
     if _is_port_open("127.0.0.1", twa_port_int):
-        logger.info(f"Port {twa_port} occupied — force-killing old process...")
-        _kill_port_process(twa_port_int)
-        if _is_port_open("127.0.0.1", twa_port_int):
-            logger.warning(f"Could not free port {twa_port}. TWA may not start correctly.")
+        if _check_health_url(f"http://127.0.0.1:{twa_port_int}/api/health", timeout=3):
+            logger.info(f"✓ Dashboard server is already running and healthy on port {twa_port}. Reusing existing instance.")
+            _start_frontend_dev()
+            _start_auto_tunnel()
+            return
+        else:
+            logger.info(f"Port {twa_port} occupied by unresponsive process — cleaning up...")
+            _kill_port_process(twa_port_int)
+            if _is_port_open("127.0.0.1", twa_port_int):
+                logger.warning(f"Could not free port {twa_port}. TWA may not start correctly.")
 
     os.environ["TWA_PORT"] = twa_port
     server_env = os.environ.copy()
@@ -489,6 +645,7 @@ def _start_twa_stack() -> None:
     logs_dir = root_dir / "logs"
     logs_dir.mkdir(exist_ok=True)
     dashboard_log_path = logs_dir / "dashboard_server.log"
+    _rotate_log_file(dashboard_log_path, max_bytes=10 * 1024 * 1024, backup_count=3)
     # Keep file handle open for the lifetime of the subprocess
     _dashboard_log_fh = open(dashboard_log_path, "a", encoding="utf-8")
     _aux_processes.append(_dashboard_log_fh)  # store so it isn't GC'd
@@ -503,9 +660,9 @@ def _start_twa_stack() -> None:
 
     _aux_processes.append(server_proc)
 
-    # Actively poll until the backend is ready (up to 20 seconds)
+    # Actively poll until the backend is ready (up to 40 seconds)
     logger.info(f"Waiting for dashboard server to bind on port {twa_port}...")
-    deadline = time.time() + 20
+    deadline = time.time() + 40
     backend_ready = False
     while time.time() < deadline:
         if server_proc.poll() is not None:
@@ -519,7 +676,7 @@ def _start_twa_stack() -> None:
             break
     if not backend_ready:
         logger.warning(
-            f"Dashboard server did not bind on port {twa_port} within 20 seconds. "
+            f"Dashboard server did not bind on port {twa_port} within 40 seconds. "
             f"Check logs/dashboard_server.log for errors."
         )
         return
@@ -555,8 +712,11 @@ def _start_frontend_dev() -> None:
 
 
 def _find_cloudflared() -> str | None:
-    # Check common Windows install paths
+    # Check common Windows install paths and local tools directory
+    root_dir = Path(__file__).resolve().parent
     candidates = [
+        str(root_dir / "tools" / "cloudflared.exe"),
+        str(root_dir / "tools" / "cloudflared" / "cloudflared.exe"),
         r"C:\Program Files (x86)\cloudflared\cloudflared.exe",
         r"C:\Program Files\cloudflared\cloudflared.exe",
         "cloudflared",
@@ -572,14 +732,14 @@ def _choose_tunnel_provider(cloudflared_exe: str | None, configured: str) -> str
     return "cloudflared"
 
 
-def _read_tunnel_url_from_log(log_paths, timeout: int = 30) -> str | None:
+def _read_tunnel_url_from_log(log_paths, timeout: int = 30, proc: subprocess.Popen | None = None) -> str | None:
     """Parse the HTTPS tunnel URL from one or more log files (cloudflare or lhr.life)."""
     import time as _time
     if isinstance(log_paths, Path):
         log_paths = [log_paths]
     deadline = _time.time() + timeout
-    # Match both Cloudflare and localhost.run URLs
-    url_re = re.compile(r"https://[a-zA-Z0-9\-]+\.(trycloudflare\.com|lhr\.life)")
+    # Match Cloudflare quick-tunnel subdomains (excluding api./www.) and localhost.run URLs
+    url_re = re.compile(r"https://(?!api\.|www\.)[a-zA-Z0-9\-]+\.(trycloudflare\.com|lhr\.life)")
     while _time.time() < deadline:
         for log_path in log_paths:
             try:
@@ -590,7 +750,9 @@ def _read_tunnel_url_from_log(log_paths, timeout: int = 30) -> str | None:
                         return match.group(0)
             except Exception:
                 pass
-        _time.sleep(1)
+        if proc is not None and proc.poll() is not None:
+            break
+        _time.sleep(0.8)
     return None
 
 
@@ -616,10 +778,63 @@ def _build_localhostrun_command(root_dir: Path, twa_port: int) -> list[str]:
     ]
 
 
+def _resolve_ca_bundle() -> str | None:
+    explicit = os.getenv("TWA_CLOUDFLARE_CA_POOL", "").strip()
+    if explicit and os.path.exists(explicit):
+        return explicit
+
+    root_dir = Path(__file__).resolve().parent
+    combined_path = root_dir / "data" / "ca_bundle.pem"
+    try:
+        pem_parts: list[str] = []
+        try:
+            import certifi
+            ca_path = certifi.where()
+            if ca_path and os.path.exists(ca_path):
+                pem_parts.append(Path(ca_path).read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            pass
+
+        if os.name == "nt":
+            import ssl
+            for store in ("ROOT", "CA"):
+                try:
+                    for der_bytes, enc_type, _trust in ssl.enum_certificates(store):
+                        if enc_type == "x509_asn":
+                            pem_parts.append(ssl.DER_cert_to_PEM_cert(der_bytes))
+                except Exception:
+                    pass
+
+        if pem_parts:
+            combined_path.parent.mkdir(parents=True, exist_ok=True)
+            combined_path.write_text("\n".join(pem_parts), encoding="utf-8")
+            return str(combined_path)
+    except Exception:
+        pass
+    return None
+
+
 def _build_cloudflared_command(cloudflared_exe: str, twa_port: int) -> list[str]:
+    protocol = os.getenv("TWA_CLOUDFLARE_PROTOCOL", "auto").strip() or "auto"
+    tunnel_token = os.getenv("TWA_CLOUDFLARE_TOKEN", "").strip()
+    ca_pool = _resolve_ca_bundle()
+    extra_args = ["--origin-ca-pool", ca_pool] if ca_pool else []
+    if tunnel_token:
+        return [
+            cloudflared_exe,
+            "tunnel",
+            "--no-autoupdate",
+            "--protocol", protocol,
+            *extra_args,
+            "run",
+            "--token", tunnel_token,
+        ]
     return [
         cloudflared_exe,
         "tunnel",
+        "--no-autoupdate",
+        "--protocol", protocol,
+        *extra_args,
         "--url",
         f"http://127.0.0.1:{twa_port}",
     ]
@@ -632,32 +847,73 @@ def _start_auto_tunnel() -> None:
         return
 
     explicit_url = os.getenv("TWA_PUBLIC_URL", "").strip()
+    twa_port = int(os.getenv("TWA_PORT", "5000") or "5000")
     if explicit_url.startswith("https://"):
         logger.info(f"TWA_PUBLIC_URL set explicitly — skipping auto-tunnel: {explicit_url[:60]}")
         _persist_twa_public_url(Path(__file__).resolve().parent, explicit_url)
+        import threading
+        threading.Thread(
+            target=_notify_bot_website_url,
+            args=(Path(__file__).resolve().parent, explicit_url, twa_port),
+            daemon=True,
+            name="twa-url-notifier",
+        ).start()
         return
 
     root_dir = Path(__file__).resolve().parent
-    twa_port = int(os.getenv("TWA_PORT", "5000") or "5000")
     logs_dir = root_dir / "logs"
     logs_dir.mkdir(exist_ok=True)
     cloudflared_exe = _find_cloudflared()
-    provider = _choose_tunnel_provider(cloudflared_exe, os.getenv("TWA_TUNNEL_PROVIDER", "auto"))
-    if not cloudflared_exe:
-        logger.warning("cloudflared not found. Auto-tunnel is disabled until cloudflared is installed or configured.")
+    ssh_exe = shutil.which("ssh")
+    configured_provider = os.getenv("TWA_TUNNEL_PROVIDER", "auto").strip().lower() or "auto"
+    if configured_provider == "localhost.run":
+        initial_provider = "localhost.run" if ssh_exe else None
+    elif configured_provider == "cloudflared":
+        initial_provider = "cloudflared" if cloudflared_exe else None
+    else:
+        initial_provider = "cloudflared" if cloudflared_exe else ("localhost.run" if ssh_exe else None)
+
+    if not initial_provider:
+        logger.warning("Neither cloudflared nor ssh was found. Auto-tunnel is disabled.")
         return
 
-    def _launch_cloudflared(log_fh, err_fh):
+    def _wait_tunnel_registered(log_paths, timeout: int = 20, proc: subprocess.Popen | None = None) -> bool:
+        import time as _time
+        deadline = _time.time() + timeout
+        while _time.time() < deadline:
+            for lp in log_paths:
+                try:
+                    if lp.exists():
+                        txt = lp.read_text(encoding="utf-8", errors="ignore")
+                        if "Registered tunnel connection" in txt:
+                            return True
+                except Exception:
+                    pass
+            if proc is not None and proc.poll() is not None:
+                break
+            _time.sleep(0.5)
+        return False
+
+    def _launch_tunnel(provider_name: str, log_fh, err_fh):
+        if provider_name == "localhost.run":
+            cmd = _build_localhostrun_command(root_dir, twa_port)
+            return subprocess.Popen(cmd, stdout=log_fh, stderr=err_fh)
         cmd = _build_cloudflared_command(cloudflared_exe, twa_port)
-        return subprocess.Popen(cmd, stdout=log_fh, stderr=err_fh)
+        env = os.environ.copy()
+        ca_pool = _resolve_ca_bundle()
+        if ca_pool:
+            env.setdefault("SSL_CERT_FILE", ca_pool)
+        return subprocess.Popen(cmd, stdout=log_fh, stderr=err_fh, env=env)
 
     def _tunnel_worker():
         import time as _time
+        active_provider = initial_provider
+        consecutive_failures = 0
+
         while True:
-            logger.info("Starting cloudflared tunnel...")
+            logger.info(f"Starting {active_provider} tunnel...")
             log_path = logs_dir / "tunnel.log"
             err_path = logs_dir / "tunnel_err.log"
-            # Clear log so we find the fresh URL quickly
             for f in (log_path, err_path):
                 try:
                     f.write_text("", encoding="utf-8")
@@ -669,57 +925,84 @@ def _start_auto_tunnel() -> None:
                 log_fh = open(log_path, "a", encoding="utf-8")
                 err_fh = open(err_path, "a", encoding="utf-8")
                 _aux_processes.extend([log_fh, err_fh])
-                proc = _launch_cloudflared(log_fh, err_fh)
+                proc = _launch_tunnel(active_provider, log_fh, err_fh)
                 _aux_processes.append(proc)
                 log_paths = [log_path, err_path]
             except Exception as e:
-                logger.warning(f"{provider} failed to launch: {e}. Retrying in 60s...")
-                _time.sleep(60)
+                logger.warning(f"{active_provider} failed to launch: {e}. Retrying...")
+                consecutive_failures += 1
+                if configured_provider == "auto" and active_provider == "cloudflared" and ssh_exe:
+                    logger.info("Switching tunnel fallback to localhost.run (SSH)...")
+                    active_provider = "localhost.run"
+                    _time.sleep(2)
+                else:
+                    _time.sleep(min(60, 5 * consecutive_failures))
                 continue
 
-            public_url = _read_tunnel_url_from_log(log_paths, timeout=60)
+            public_url = _read_tunnel_url_from_log(log_paths, timeout=45, proc=proc)
             if public_url:
-                logger.info(f"✅ Tunnel active: {public_url}")
-                _persist_twa_public_url(root_dir, public_url)
-                try:
-                    _time.sleep(3)
-                    _sync_menu_buttons(root_dir, public_url)
-                    logger.info("✅ Telegram persistent menu button cleared; use /gallery for a fresh Mini App link")
-                except Exception as e:
-                    logger.warning(f"Menu button sync failed: {e}")
-                fail_count = 0
-                while proc.poll() is None:
-                    _time.sleep(30)
-                    healthy = _probe_tunnel_health(public_url, twa_port)
-                        
-                    if not healthy:
-                        fail_count += 1
-                        logger.warning(f"Tunnel health check failed ({fail_count}/3): {public_url}")
-                        if fail_count >= 3:
-                            logger.error(f"Tunnel {public_url} is dead! Force killing SSH process.")
-                            try:
-                                proc.terminate()
-                                proc.kill()
-                            except Exception:
-                                pass
+                if active_provider == "cloudflared":
+                    registered = _wait_tunnel_registered(log_paths, timeout=20, proc=proc)
+                else:
+                    registered = proc.poll() is None
+
+                if registered:
+                    consecutive_failures = 0
+                    logger.info(f"✅ Tunnel active ({active_provider}): {public_url}")
+                    _persist_twa_public_url(root_dir, public_url)
+                    try:
+                        _time.sleep(2)
+                        _sync_menu_buttons(root_dir, public_url)
+                        logger.info("✅ Telegram persistent menu button cleared; use /gallery for a fresh Mini App link")
+                    except Exception as e:
+                        logger.warning(f"Menu button sync failed: {e}")
+                    _notify_bot_website_url(root_dir, public_url, twa_port=twa_port)
+                    while proc.poll() is None:
+                        _time.sleep(60)
+                        if proc.poll() is not None:
                             break
-                    else:
-                        fail_count = 0  # Reset on success
+                        if not _check_health_url(f"http://127.0.0.1:{twa_port}/api/health", timeout=5):
+                            logger.warning(f"Local dashboard on port {twa_port} is busy or unreachable; keeping tunnel alive.")
+                else:
+                    consecutive_failures += 1
+                    logger.warning(f"{active_provider} created {public_url} but failed to register edge connection.")
+                    with suppress(Exception):
+                        proc.terminate()
             else:
-                logger.warning("Tunnel URL not detected within 60s — will retry when process exits.")
+                consecutive_failures += 1
+                logger.warning(f"{active_provider} did not return a valid tunnel URL.")
 
             try:
                 proc.wait(timeout=5)
             except Exception:
                 pass
-            
-            logger.warning("Tunnel disconnected — restarting in 5s...")
-            _time.sleep(5)
+            finally:
+                for fh in (log_fh, err_fh):
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+
+            # Automatic failover in auto mode when cloudflared fails (e.g., api.trycloudflare.com TLS/rate limit)
+            if configured_provider == "auto":
+                if active_provider == "cloudflared" and ssh_exe:
+                    logger.warning("Cloudflare quick tunnel unavailable — failing over to localhost.run (SSH)...")
+                    active_provider = "localhost.run"
+                    _time.sleep(2)
+                    continue
+                if active_provider == "localhost.run" and cloudflared_exe and consecutive_failures >= 2:
+                    logger.warning("localhost.run exited — retrying cloudflared...")
+                    active_provider = "cloudflared"
+                    consecutive_failures = 0
+
+            backoff = min(45, 5 * max(1, consecutive_failures))
+            logger.warning(f"Tunnel process exited — restarting in {backoff}s...")
+            _time.sleep(backoff)
 
     import threading
     t = threading.Thread(target=_tunnel_worker, daemon=True, name="tunnel-watchdog")
     t.start()
-    logger.info(f"Tunnel watchdog started ({provider}).")
+    logger.info(f"Tunnel watchdog started ({initial_provider}).")
 
 
 def _stop_aux_processes() -> None:
@@ -760,18 +1043,6 @@ def _stop_aux_processes() -> None:
             except Exception:
                 pass
 
-    
-    # Clean up lock files
-    try:
-        pid_file = os.path.join(os.getcwd(), "data", "afterdark.pid")
-        lock_file = os.path.join(os.getcwd(), "data", "afterdark.lock")
-        if os.path.exists(pid_file):
-            os.remove(pid_file)
-        if os.path.exists(lock_file):
-            os.remove(lock_file)
-    except Exception:
-        pass
-    
     _aux_processes.clear()
 
 # Register cleanup on any exit
@@ -913,10 +1184,170 @@ async def sync_group_history(client: Client):
     logger.info("ℹ️ History sync delegated to website (User Session).")
 
 
-async def main():
+def run_web_only(port: int = 5000) -> None:
+    """Run only the Web Dashboard (FastAPI) and frontend dev server, without Telegram bot or tunnel."""
+    if not _check_single_instance("afterdark_web"):
+        return
+
+    root_dir = Path(__file__).resolve().parent
+    server_script = root_dir / "dashboard/server.py"
+    if not server_script.exists():
+        logger.error("TWA server script not found at dashboard/server.py")
+        return
+
+    width = 84
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    pid = os.getpid()
+    top = "+" + ("=" * (width - 2)) + "+"
+    sep = "|" + ("-" * (width - 2)) + "|"
+    print(f"\n\033[1;36m{top}\033[0m")
+    print(f"\033[1;36m| {'AfterDark Web Gallery (Local Mode)'.center(width - 4)} |\033[0m")
+    print(f"\033[1;36m| {'Independent Local Web Server — No Bot, No Tunnels'.center(width - 4)} |\033[0m")
+    print(f"\033[1;36m{sep}\033[0m")
+    print(f"\033[1;37m| Local Website : http://localhost:{port:<50} |\033[0m")
+    print(f"\033[1;37m| Vite Dev      : http://localhost:3000{' ' * 43} |\033[0m")
+    print(f"\033[1;37m| PID           : {pid:<64} |\033[0m")
+    print(f"\033[1;37m| Started       : {now:<64} |\033[0m")
+    print(f"\033[1;36m{top}\033[0m\n")
+
+    if _is_port_open("127.0.0.1", port):
+        if not _check_health_url(f"http://127.0.0.1:{port}/api/health", timeout=2):
+            logger.info(f"Port {port} occupied — cleaning up old process...")
+            _kill_port_process(port)
+
+    os.environ["TWA_PORT"] = str(port)
+    os.environ["TWA_TUNNEL_AUTOSTART"] = "0"
+    os.environ["TWA_SYNC_TELEGRAM"] = "0"
+
+    server_env = os.environ.copy()
+    server_env["TWA_PORT"] = str(port)
+    server_env["TWA_TUNNEL_AUTOSTART"] = "0"
+    server_env["TWA_SYNC_TELEGRAM"] = "0"
+
+    logs_dir = root_dir / "logs"
+    logs_dir.mkdir(exist_ok=True)
+    dashboard_log_path = logs_dir / "dashboard_server.log"
+    _dashboard_log_fh = open(dashboard_log_path, "a", encoding="utf-8")
+    _aux_processes.append(_dashboard_log_fh)
+
+    server_proc = subprocess.Popen(
+        [sys.executable, str(server_script)],
+        cwd=str(root_dir),
+        env=server_env,
+        stdout=_dashboard_log_fh,
+        stderr=_dashboard_log_fh,
+    )
+    _aux_processes.append(server_proc)
+
+    _start_frontend_dev()
+
+    logger.info(f"🚀 AfterDark Web Server is LIVE at http://localhost:{port}")
+    logger.info("Press Ctrl+C to stop.")
+
+    try:
+        while server_proc.poll() is None:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        logger.info("\nStopping AfterDark Web Server...")
+    finally:
+        _stop_aux_processes()
+        _release_single_instance("afterdark_web")
+        logger.info("Web server shutdown complete.")
+
+
+def run_miniapp_only(port: int = 5001) -> None:
+    """Run only the Telegram Mini App server and Cloudflare Tunnel, independent of Bot and Local Website."""
+    if not _check_single_instance("afterdark_miniapp"):
+        return
+
+    root_dir = Path(__file__).resolve().parent
+    server_script = root_dir / "dashboard/server.py"
+    if not server_script.exists():
+        logger.error("TWA server script not found at dashboard/server.py")
+        return
+
+    width = 84
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    pid = os.getpid()
+    top = "+" + ("=" * (width - 2)) + "+"
+    sep = "|" + ("-" * (width - 2)) + "|"
+    print(f"\n\033[1;36m{top}\033[0m")
+    print(f"\033[1;36m| {'AfterDark Mini App (TWA + Tunnel)'.center(width - 4)} |\033[0m")
+    print(f"\033[1;36m| {'Independent Mini App Server — No Bot, No Local Vite'.center(width - 4)} |\033[0m")
+    print(f"\033[1;36m{sep}\033[0m")
+    print(f"\033[1;37m| Mini App Port : http://127.0.0.1:{port:<47} |\033[0m")
+    print(f"\033[1;37m| PID           : {pid:<64} |\033[0m")
+    print(f"\033[1;37m| Started       : {now:<64} |\033[0m")
+    print(f"\033[1;36m{top}\033[0m\n")
+
+    if _is_port_open("127.0.0.1", port):
+        if not _check_health_url(f"http://127.0.0.1:{port}/api/health", timeout=2):
+            logger.info(f"Port {port} occupied — cleaning up old process...")
+            _kill_port_process(port)
+
+    os.environ["TWA_PORT"] = str(port)
+    os.environ["TWA_TUNNEL_AUTOSTART"] = "1"
+    os.environ.setdefault("TWA_SYNC_TELEGRAM", "1")
+
+    server_env = os.environ.copy()
+    server_env["TWA_PORT"] = str(port)
+    server_env.setdefault("TELEGRAM_GALLERY_AUTH", "auto")
+
+    logs_dir = root_dir / "logs"
+    logs_dir.mkdir(exist_ok=True)
+    miniapp_log_path = logs_dir / "miniapp_server.log"
+    _rotate_log_file(miniapp_log_path, max_bytes=10 * 1024 * 1024, backup_count=3)
+    _miniapp_log_fh = open(miniapp_log_path, "a", encoding="utf-8")
+    _aux_processes.append(_miniapp_log_fh)
+
+    server_proc = subprocess.Popen(
+        [sys.executable, str(server_script)],
+        cwd=str(root_dir),
+        env=server_env,
+        stdout=_miniapp_log_fh,
+        stderr=_miniapp_log_fh,
+    )
+    _aux_processes.append(server_proc)
+
+    logger.info(f"Waiting for Mini App server to bind on port {port}...")
+    deadline = time.time() + 40
+    backend_ready = False
+    while time.time() < deadline:
+        if server_proc.poll() is not None:
+            logger.warning(f"Mini App server exited early (code {server_proc.returncode}). Check logs/miniapp_server.log.")
+            _stop_aux_processes()
+            _release_single_instance("afterdark_miniapp")
+            return
+        if _is_port_open("127.0.0.1", port):
+            backend_ready = True
+            break
+        time.sleep(0.5)
+
+    if not backend_ready:
+        logger.warning(f"Mini App server did not bind on port {port} within 40s.")
+        _stop_aux_processes()
+        _release_single_instance("afterdark_miniapp")
+        return
+
+    logger.info(f"✓ Mini App backend ready on http://127.0.0.1:{port}")
+    _start_auto_tunnel()
+    logger.info("Press Ctrl+C to stop.")
+
+    try:
+        while server_proc.poll() is None:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        logger.info("\nStopping AfterDark Mini App...")
+    finally:
+        _stop_aux_processes()
+        _release_single_instance("afterdark_miniapp")
+        logger.info("Mini App shutdown complete.")
+
+
+async def main(instance_name: str = "afterdark"):
     """Main bot entry point with enhanced error handling and monitoring"""
     print_banner()
-    if not _check_single_instance():
+    if not _check_single_instance(instance_name):
         return
 
     # Step 1: Validate configuration
@@ -1049,16 +1480,13 @@ async def main():
         logger.error(f"Error during cleanup: {e}")
     finally:
         _stop_aux_processes()
+        _release_single_instance(instance_name)
         logger.info("Bot execution ended")
 
-if __name__ == "__main__":
-    # Setup signal handlers
+
+def main_bot_entry(instance_name: str = "afterdark") -> None:
+    """Entry point for running the bot with proper async lifecycle and signal handling."""
     loop = asyncio.get_event_loop()
-    
-    # Windows doesn't support adding signal handlers to the loop easily for SIGINT/SIGTERM in some versions
-    # but we can try basic signal handling. 
-    # For better cross-platform support, we just rely on KeyboardInterrupt for local dev, 
-    # but for production on Linux, add_signal_handler is better.
     
     def handle_exception(loop, context):
         msg = context.get("exception", context["message"])
@@ -1075,6 +1503,7 @@ if __name__ == "__main__":
             logger.error(f"Error during shutdown disconnect: {e}")
         finally:
             _stop_aux_processes()
+            _release_single_instance(instance_name)
             
         tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
         for task in tasks:
@@ -1092,22 +1521,52 @@ if __name__ == "__main__":
     loop.set_exception_handler(handle_exception)
 
     try:
-        loop.run_until_complete(main())
+        loop.run_until_complete(main(instance_name=instance_name))
     except KeyboardInterrupt:
         logger.warning("\nBot stopped by user interrupt (KeyboardInterrupt)")
-        # On Windows or when signal handlers don't catch it first, ensure cleanup runs
         try:
             if loop.is_running():
-                # If loop is still running, schedule shutdown
                 loop.create_task(shutdown("SIGINT", loop))
             else:
-                # If loop stopped, run shutdown explicitly
                 loop.run_until_complete(shutdown("SIGINT", loop))
         except Exception as e:
             logger.critical(f"Error executing emergency shutdown: {e}")
             _stop_aux_processes()
+            _release_single_instance(instance_name)
     finally:
+        _release_single_instance(instance_name)
         logger.info("System shutdown complete")
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="AfterDark Service Launcher")
+    parser.add_argument("--web-only", action="store_true", help="Run only the local web dashboard and frontend")
+    parser.add_argument("--miniapp-only", action="store_true", help="Run only the Telegram Mini App server and Cloudflare tunnel")
+    parser.add_argument("--bot-only", action="store_true", help="Run only the Telegram bot")
+    parser.add_argument("--no-tunnel", action="store_true", help="Run bot + local web dashboard without Cloudflare tunnel")
+    parser.add_argument("--port", type=int, default=5000, help="Web dashboard port (default: 5000)")
+    parser.add_argument("--miniapp-port", type=int, default=int(os.getenv("TWA_MINIAPP_PORT", "5001") or "5001"), help="Mini App port (default: 5001)")
+    args = parser.parse_args()
+
+    if args.web_only:
+        run_web_only(port=args.port)
+        sys.exit(0)
+
+    if args.miniapp_only:
+        run_miniapp_only(port=args.miniapp_port)
+        sys.exit(0)
+
+    if args.no_tunnel:
+        os.environ["TWA_TUNNEL_AUTOSTART"] = "0"
+
+    if args.bot_only:
+        os.environ["TWA_AUTOSTART"] = "0"
+        os.environ["TWA_TUNNEL_AUTOSTART"] = "0"
+        main_bot_entry(instance_name="afterdark_bot")
+        sys.exit(0)
+
+    main_bot_entry(instance_name="afterdark")
 
 
 

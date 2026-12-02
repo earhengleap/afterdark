@@ -38,3 +38,44 @@ export function formatDate(ts) {
     year: 'numeric', month: 'short', day: 'numeric',
   })
 }
+
+/** URL-safe slug from media title */
+export function slugifyTitle(text) {
+  if (!text) return ''
+  return String(text)
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, '')
+    .trim()
+    .replace(/[\s_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+}
+
+/** Clean, professional watch URL: /watch/12679/title-slug */
+export function getMediaWatchPath(itemOrId) {
+  if (!itemOrId) return '/'
+  if (typeof itemOrId !== 'object') return `/watch/${itemOrId}`
+  const id = itemOrId.message_id || itemOrId.id
+  const rawTitle = itemOrId.ai_title || itemOrId.caption || itemOrId.file_name || ''
+  const slug = slugifyTitle(rawTitle)
+  return slug ? `/watch/${id}/${slug}` : `/watch/${id}`
+}
+
+/** Update document title and OpenGraph/meta description tags cleanly */
+export function setDocumentMeta({ title, description }) {
+  if (typeof document === 'undefined') return
+  const cleanTitle = title || 'AfterDark — Stream & Discover'
+  const cleanDesc = description || 'High-definition video streaming and curated media discovery.'
+  document.title = cleanTitle
+
+  const setMeta = (selector, content) => {
+    const el = document.querySelector(selector)
+    if (el) el.setAttribute('content', content)
+  }
+
+  setMeta('meta[name="description"]', cleanDesc)
+  setMeta('meta[property="og:title"]', cleanTitle)
+  setMeta('meta[property="og:description"]', cleanDesc)
+  setMeta('meta[name="twitter:title"]', cleanTitle)
+  setMeta('meta[name="twitter:description"]', cleanDesc)
+}

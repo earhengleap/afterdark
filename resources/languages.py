@@ -28,7 +28,7 @@ class Languages:
         'en': {
             # Basics
             'welcome_title': 'Welcome',
-            'bot_name': 'AfterDark Vault',
+            'bot_name': 'AfterDark',
             'welcome_description': 'Your premium companion for downloading and managing media across X (Twitter), RedGifs, Videy, and more!',
             'quick_actions': 'Quick Actions:',
             'download_video': 'Download Media',
@@ -122,7 +122,7 @@ class Languages:
         # ── KHMER ─────────────────────────────────────────────────────────────
         'km': {
             'welcome_title': 'សូមស្វាគមន៍',
-            'bot_name': 'AfterDark Vault',
+            'bot_name': 'AfterDark',
             'welcome_description': 'ជំនួយការពិសេសសម្រាប់ទាញយក និងគ្រប់គ្រងមេឌៀពី X (Twitter), RedGifs, Videy និងច្រើនទៀត!',
             'quick_actions': 'សកម្មភាពរហ័ស៖',
             'download_video': 'ទាញយកមេឌៀ',
@@ -208,7 +208,7 @@ class Languages:
         # ── KOREAN ────────────────────────────────────────────────────────────
         'ko': {
             'welcome_title': '환영합니다',
-            'bot_name': 'AfterDark Vault',
+            'bot_name': 'AfterDark',
             'welcome_description': 'X(Twitter), RedGifs, Videy 등에서 미디어를 다운로드하고 관리하는 프리미엄 도우미!',
             'quick_actions': '빠른 작업:',
             'download_video': '미디어 다운로드',
@@ -294,7 +294,7 @@ class Languages:
         # ── CHINESE (Simplified) ───────────────────────────────────────────────
         'zh': {
             'welcome_title': '欢迎',
-            'bot_name': 'AfterDark Vault',
+            'bot_name': 'AfterDark',
             'welcome_description': '您的高级媒体下载和管理助手，支持 X (Twitter)、RedGifs、Videy 等！',
             'quick_actions': '快速操作：',
             'download_video': '下载媒体',
@@ -380,7 +380,7 @@ class Languages:
         # ── JAPANESE ──────────────────────────────────────────────────────────
         'ja': {
             'welcome_title': 'ようこそ',
-            'bot_name': 'AfterDark Vault',
+            'bot_name': 'AfterDark',
             'welcome_description': 'X（Twitter）、RedGifs、Videyなどからメディアをダウンロード・管理するプレミアムアシスタント！',
             'quick_actions': 'クイックアクション：',
             'download_video': 'メディアをダウンロード',
@@ -466,7 +466,7 @@ class Languages:
         # ── RUSSIAN ───────────────────────────────────────────────────────────
         'ru': {
             'welcome_title': 'Добро пожаловать',
-            'bot_name': 'AfterDark Vault',
+            'bot_name': 'AfterDark',
             'welcome_description': 'Ваш премиальный помощник для загрузки и управления медиафайлами из X (Twitter), RedGifs, Videy и других!',
             'quick_actions': 'Быстрые действия:',
             'download_video': 'Скачать медиа',

@@ -13,7 +13,7 @@ Telegram Mini App Gallery Server.
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager, suppress
 import base64
 import hashlib
@@ -23,6 +23,7 @@ import json
 import logging
 import mimetypes
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -37,6 +38,7 @@ import urllib.request
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -53,10 +55,13 @@ except Exception:
 class CachedStaticFiles(StaticFiles):
     async def get_response(self, path: str, scope) -> Response:
         response = await super().get_response(path, scope)
-        if response.status_code == 200:
+        if response.status_code in (200, 206):
             ext = path.lower().split(".")[-1] if "." in path else ""
-            if ext in ("jpg", "jpeg", "png", "gif", "webp", "mp4", "webm", "mov"):
+            if ext in ("jpg", "jpeg", "png", "gif", "webp"):
                 response.headers["Cache-Control"] = "public, max-age=2592000, immutable"
+            elif ext in ("mp4", "webm", "mov", "m4v", "mkv"):
+                response.headers["Cache-Control"] = "public, max-age=2592000, immutable"
+                response.headers["Accept-Ranges"] = "bytes"
             elif ext in ("css", "js"):
                 # Short cache for CSS/JS so tunnel users get fresh files
                 response.headers["Cache-Control"] = "public, max-age=60, must-revalidate"
@@ -75,6 +80,8 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from config.settings import API_HASH, API_ID, BOT_TOKEN, BOT_USERNAME, CHAT_ID, SESSION_STRING  # noqa: E402
+from core.database import history_db  # noqa: E402
+from core.cache import app_cache  # noqa: E402
 
 try:  # noqa: E402
     from config.settings import FFMPEG_PATH as SETTINGS_FFMPEG_PATH
@@ -96,26 +103,33 @@ except ValueError:
     SYNC_API_MAX_WAIT_SECONDS = 18
 EAGER_DOWNLOAD_MEDIA = os.getenv("TWA_EAGER_DOWNLOAD_MEDIA", "0").strip() == "1"
 CDN_ONLY_MODE = os.getenv("TWA_CDN_ONLY", "1").strip().lower() in {"1", "true", "yes", "on"}  # Default: ON
+
+# Number of parallel MTProto media transmissions in Pyrofork.
+# Keep default at 3 (Telegram's per-DC sweet spot that avoids upload.GetFile FloodWait!).
+try:
+    CDN_STREAM_CONCURRENCY = max(1, min(4, int(os.getenv("TWA_STREAM_CONCURRENCY", "3").strip() or "3")))
+except ValueError:
+    CDN_STREAM_CONCURRENCY = 3
 CDN_CLEANUP = os.getenv("TWA_CDN_CLEANUP", "0").strip().lower() in {"1", "true", "yes", "on"}
 EAGER_VIDEO_THUMBS = os.getenv("TWA_EAGER_VIDEO_THUMBS", "1").strip().lower() not in {"0", "off", "false", "disabled", "no"}
 EAGER_IMAGE_THUMBS = os.getenv("TWA_EAGER_IMAGE_THUMBS", "1").strip().lower() not in {"0", "off", "false", "disabled", "no"}
-PARALLEL_THUMB_DOWNLOADS = max(1, min(5, int(os.getenv("TWA_PARALLEL_THUMBS", "3").strip() or "3")))
+PARALLEL_THUMB_DOWNLOADS = max(1, min(2, int(os.getenv("TWA_PARALLEL_THUMBS", "1").strip() or "1")))
 LIVE_SYNC_ENABLED = os.getenv("TWA_LIVE_SYNC", "1").strip().lower() not in {"0", "off", "false", "disabled", "no"}
 try:
-    LIVE_SYNC_SECONDS = max(3, int(os.getenv("TWA_LIVE_SYNC_SECONDS", "5").strip() or "5"))
+    LIVE_SYNC_SECONDS = max(1, int(os.getenv("TWA_LIVE_SYNC_SECONDS", "2").strip() or "2"))
 except ValueError:
-    LIVE_SYNC_SECONDS = 5
-# Live sync — only scan the most recent N messages each cycle so it stays fast.
-# New uploads from the bot appear at the top of history, so 50 is plenty.
+    LIVE_SYNC_SECONDS = 2
+# Live sync — only scan the most recent N messages each cycle so it stays ultra-fast.
+# New uploads from the bot appear at the top of history, so 25 is plenty.
 try:
-    LIVE_SYNC_LIMIT = max(10, int(os.getenv("TWA_LIVE_SYNC_LIMIT", "50").strip() or "50"))
+    LIVE_SYNC_LIMIT = max(10, int(os.getenv("TWA_LIVE_SYNC_LIMIT", "25").strip() or "25"))
 except ValueError:
-    LIVE_SYNC_LIMIT = 50
+    LIVE_SYNC_LIMIT = 25
 AI_TITLE_ENABLED = os.getenv("TWA_AI_TITLES", "1").strip().lower() not in {"0", "off", "false", "disabled", "no"}
 AI_TITLE_PROVIDER = os.getenv("TWA_AI_TITLE_PROVIDER", "ollama").strip().lower() or "ollama"
 AI_TITLE_OLLAMA_URL = os.getenv("TWA_AI_OLLAMA_URL", "http://127.0.0.1:11434/api/generate").strip()
-# Default to a lightweight local vision model that runs reliably on low resources.
-AI_TITLE_MODEL = os.getenv("TWA_AI_MODEL", "moondream:latest").strip() or "moondream:latest"
+# Default to an uncensored lightweight local vision model that runs reliably on low resources.
+AI_TITLE_MODEL = os.getenv("TWA_AI_MODEL", "huihui_ai/qwen2.5-vl-abliterated:3b").strip() or "huihui_ai/qwen2.5-vl-abliterated:3b"
 _fallback_models_raw = os.getenv("TWA_AI_FALLBACK_MODELS", "").strip()
 AI_TITLE_FALLBACK_MODELS: List[str] = []
 _seen_models: set[str] = set()
@@ -219,6 +233,12 @@ logging.getLogger("pyrogram").setLevel(logging.WARNING)
 logging.getLogger("pyrogram.session.session").setLevel(logging.WARNING)
 # Suppress "socket.send() raised exception" from harmless disconnections
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.ERROR)
+try:
+    from core.logger import SuppressStdoutSpam
+    if not isinstance(sys.stdout, SuppressStdoutSpam):
+        sys.stdout = SuppressStdoutSpam(sys.stdout)
+except Exception:
+    pass
 
 logger = logging.getLogger("twa.gallery")
 
@@ -372,6 +392,15 @@ class TelegramGalleryService:
         self._base_session_name = GALLERY_USER_SESSION
         self._active_session_name = GALLERY_USER_SESSION
         self._session_clone_name: Optional[str] = None
+        self._media_by_id: Dict[int, Dict[str, Any]] = {}
+        self._cached_stats: Optional[Dict[str, int]] = None
+        self._cached_ai_count: Optional[int] = None
+        self._message_obj_cache: OrderedDict[int, Tuple[float, Any]] = OrderedDict()
+        self._msg_inflight: Dict[int, asyncio.Future] = {}
+        self._hot_chunk_cache: OrderedDict[Tuple[int, int], bytes] = OrderedDict()
+        self._sse_subscribers: set[asyncio.Queue] = set()
+        self._active_streams: int = 0
+        self._last_user_media_at: float = 0.0
 
         self.session_mode = self._resolve_session_mode()
         if self.session_mode == "user":
@@ -422,6 +451,7 @@ class TelegramGalleryService:
                 session_string=SESSION_STRING if SESSION_STRING else None,
                 in_memory=bool(SESSION_STRING), # Only in-memory if we have a string
                 workdir=str(self.cache_dir),
+                max_concurrent_transmissions=CDN_STREAM_CONCURRENCY,
             )
 
         resolved_name = session_name or "web_gallery_session"
@@ -434,6 +464,7 @@ class TelegramGalleryService:
             # when multiple TWA backends are accidentally started.
             in_memory=True,
             workdir=str(self.cache_dir),
+            max_concurrent_transmissions=CDN_STREAM_CONCURRENCY,
         )
 
     @staticmethod
@@ -538,8 +569,15 @@ class TelegramGalleryService:
 
     async def start(self) -> None:
         async with self._start_lock:
-            if self._started:
+            if self._started and getattr(self.client, "is_connected", False):
                 return
+            if getattr(self.client, "is_connected", False):
+                self._started = True
+                return
+            if self._started:
+                with suppress(Exception):
+                    await self.client.stop()
+                self._started = False
 
             try:
                 await self.client.start()
@@ -630,60 +668,73 @@ class TelegramGalleryService:
         from pyrogram.handlers import MessageHandler
 
     async def process_realtime_message(self, chat_id: int, message_id: int) -> None:
-        """Process a specific message from Telegram and add it to the index if it contains media."""
+        """Process a specific message from Telegram and add it to the index immediately."""
         try:
             if not self._started:
                 await self.start()
-            
-            message = await self.client.get_messages(chat_id, message_id)
-            if not message:
-                logger.warning(f"[REALTIME] Could not fetch message {message_id} from chat {chat_id}")
+
+            mid = int(message_id)
+            if mid in self._media_by_id:
                 return
+
+            message = await self.client.get_messages(chat_id, mid)
+            if not message:
+                logger.warning(f"[REALTIME] Could not fetch message {mid} from chat {chat_id}")
+                return
+
+            self.cache_message_obj(mid, message)
 
             media_tuple = self._extract_media(message)
             if not media_tuple:
-                logger.debug(f"[REALTIME] No media extracted from message {message_id}")
+                logger.debug(f"[REALTIME] No media extracted from message {mid}")
                 return
 
             media_kind, media_obj, mime_type, ext = media_tuple
-            
-            # Skip if already in index
-            existing_ids = {int(x.get("message_id", 0)) for x in self.media_index}
-            if message_id in existing_ids:
+
+            if mid in self._media_by_id:
                 return
 
-            local_name = f"{message_id}_{media_kind}{ext}"
+            local_name = f"{mid}_{media_kind}{ext}"
 
             msg_date = message.date
             if msg_date and msg_date.tzinfo is None:
                 msg_date = msg_date.replace(tzinfo=timezone.utc)
+            effective_dt = (msg_date or datetime.now(timezone.utc)).astimezone(timezone.utc)
 
-            item_url = f"/api/file/{message_id}"
+            item_url = f"/api/file/{mid}"
             cdn_url: Optional[str] = ""
 
-            # Build thumb URL
+            # Build proper thumb URL immediately
+            thumb_unavailable = False
             if media_kind == "image":
-                thumb_url = cdn_url or item_url
+                cached_img_thumb = self._image_thumb_path(mid)
+                thumb_url = f"/media/{cached_img_thumb.name}" if cached_img_thumb.exists() else f"/api/thumb/{mid}/image"
             else:
-                thumb_obj = self._pick_best_thumb(media_obj)
-                if thumb_obj:
-                    thumb_url = f"/api/thumb/{message_id}"
+                cached_vid_thumb = self._thumb_url_if_cached(mid)
+                if cached_vid_thumb:
+                    thumb_url = cached_vid_thumb
+                elif self._pick_best_thumb(media_obj):
+                    thumb_url = f"/api/thumb/{mid}"
                 else:
                     thumb_url = "/assets/video-placeholder.svg"
 
-            media_size = getattr(media_obj, "file_size", None) or 0
+            media_size = int(getattr(media_obj, "file_size", None) or 0)
 
             new_item: Dict[str, Any] = {
-                "message_id": message_id,
+                "message_id": mid,
                 "media_kind": media_kind,
+                "file_type": media_kind,
                 "mime_type": mime_type or "",
                 "file_name": local_name,
                 "url": item_url,
                 "cdn_url": cdn_url or "",
                 "thumb_url": thumb_url,
+                "thumb_unavailable": thumb_unavailable,
                 "size": media_size,
-                "date": msg_date.isoformat() if msg_date else "",
-                "caption": str(message.caption or ""),
+                "file_size": media_size,
+                "date": effective_dt.isoformat(),
+                "timestamp": int(effective_dt.timestamp()),
+                "caption": str(message.caption or "").strip(),
                 "is_cached": False,
                 "ai_title": "",
                 "ai_description": "",
@@ -691,29 +742,45 @@ class TelegramGalleryService:
                 "width": getattr(media_obj, "width", None) or 0,
                 "height": getattr(media_obj, "height", None) or 0,
             }
+            self._ensure_item_ai_fields(new_item)
 
-            # Add to index (newest first)
+            # Add to index immediately so /api/media, /api/file, and /api/thumb resolve in 0ms
             self.media_index.insert(0, new_item)
-            logger.info(f"[REALTIME] New {media_kind} detected: message_id={message_id}")
+            self.last_sync_at = datetime.now(timezone.utc).isoformat()
+            self._rebuild_indices()
+            await app_cache.clear()
+            self.notify_subscribers({
+                "type": "new_media",
+                "message_id": mid,
+                "total": len(self.media_index),
+                "latest_message_id": mid,
+            })
+            logger.info(f"[REALTIME] New {media_kind} indexed instantly: message_id={mid}")
 
             # Queue AI title generation
-            self._enqueue_ai_title(message_id)
+            self._enqueue_ai_title(mid)
 
-            # Try to get thumbnail in background
+            # Warm thumbnail immediately so static /media/*.jpg is ready
             try:
                 if media_kind == "video":
-                    thumb = await self._ensure_video_thumb(message, media_obj, message_id)
+                    thumb = await self._ensure_video_thumb(message, media_obj, mid)
                     if thumb and thumb.exists():
                         new_item["thumb_url"] = f"/media/{thumb.name}"
                 elif media_kind == "image":
-                    thumb = await self._ensure_image_thumb(message, media_obj, message_id)
+                    thumb = await self._ensure_image_thumb(message, media_obj, mid)
                     if thumb and thumb.exists():
                         new_item["thumb_url"] = f"/media/{thumb.name}"
             except Exception as e:
-                logger.debug(f"[REALTIME] Thumb error for {message_id}: {e}")
+                logger.debug(f"[REALTIME] Thumb error for {mid}: {e}")
 
-            # Persist index to disk
-            self._save_index()
+            await app_cache.clear()
+            self._schedule_save_index()
+            self.notify_subscribers({
+                "type": "thumb_ready",
+                "message_id": mid,
+                "thumb_url": new_item.get("thumb_url", ""),
+                "total": len(self.media_index),
+            })
 
         except Exception as e:
             logger.warning(f"[REALTIME] Error processing realtime message {message_id}: {e}")
@@ -752,6 +819,150 @@ class TelegramGalleryService:
             self._scrub_blocked_ai_titles()
             if normalized:
                 self._save_index()
+            else:
+                self._rebuild_indices()
+
+    def _rebuild_indices(self) -> None:
+        self._media_by_id = {int(x["message_id"]): x for x in self.media_index if "message_id" in x}
+        self._cached_stats = None
+        self._cached_ai_count = None
+
+    def get_media_by_id(self, message_id: int) -> Optional[Dict[str, Any]]:
+        if not self._media_by_id and self.media_index:
+            self._rebuild_indices()
+        return self._media_by_id.get(int(message_id))
+
+    def get_gallery_stats(self) -> Dict[str, int]:
+        if self._cached_stats is None:
+            self._cached_stats = compute_gallery_stats(self.media_index)
+        return self._cached_stats
+
+    def get_ai_titled_count(self) -> int:
+        if self._cached_ai_count is None:
+            self._cached_ai_count = count_ai_titled_items(self.media_index)
+        return self._cached_ai_count
+
+    def cache_message_obj(self, message_id: int, msg: Any) -> None:
+        if not msg or getattr(msg, "empty", False):
+            return
+        mid = int(message_id)
+        self._message_obj_cache[mid] = (time.monotonic(), msg)
+        self._message_obj_cache.move_to_end(mid)
+        while len(self._message_obj_cache) > 2500:
+            self._message_obj_cache.popitem(last=False)
+
+    def _get_warm_message(self, message_id: int) -> Any:
+        mid = int(message_id)
+        cached = self._message_obj_cache.get(mid)
+        if cached:
+            ts, msg = cached
+            if time.monotonic() - ts < 2700:  # 45 minutes TTL
+                self._message_obj_cache.move_to_end(mid)
+                return msg
+            self._message_obj_cache.pop(mid, None)
+        return None
+
+    async def get_cached_message(self, message_id: int) -> Any:
+        mid = int(message_id)
+        warm = self._get_warm_message(mid)
+        if warm is not None:
+            return warm
+
+        inflight = self._msg_inflight.get(mid)
+        if inflight is not None:
+            return await asyncio.shield(inflight)
+
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._msg_inflight[mid] = fut
+        try:
+            msg = await self.client.get_messages(CHAT_ID, mid)
+            if msg and not getattr(msg, "empty", False):
+                self.cache_message_obj(mid, msg)
+                fut.set_result(msg)
+                return msg
+            fut.set_result(None)
+            return None
+        except Exception as e:
+            logger.warning(f"[MSG-CACHE] Failed to get message {mid}: {e}")
+            fut.set_result(None)
+            return None
+        finally:
+            self._msg_inflight.pop(mid, None)
+
+    def get_hot_chunk(self, message_id: int, block_index: int) -> Optional[bytes]:
+        key = (int(message_id), int(block_index))
+        data = self._hot_chunk_cache.get(key)
+        if data is not None:
+            self._hot_chunk_cache.move_to_end(key)
+        return data
+
+    def put_hot_chunk(self, message_id: int, block_index: int, data: bytes) -> None:
+        if not data:
+            return
+        key = (int(message_id), int(block_index))
+        self._hot_chunk_cache[key] = data
+        self._hot_chunk_cache.move_to_end(key)
+        while len(self._hot_chunk_cache) > 48:
+            self._hot_chunk_cache.popitem(last=False)
+
+    def is_user_streaming(self) -> bool:
+        return self._active_streams > 0 or (time.monotonic() - self._last_user_media_at) < 4.0
+
+    def notify_subscribers(self, event: Dict[str, Any]) -> None:
+        if not self._sse_subscribers:
+            return
+        dead: List[asyncio.Queue] = []
+        for q in list(self._sse_subscribers):
+            try:
+                if q.full():
+                    with suppress(asyncio.QueueEmpty):
+                        q.get_nowait()
+                q.put_nowait(event)
+            except Exception:
+                dead.append(q)
+        for q in dead:
+            self._sse_subscribers.discard(q)
+
+    async def ensure_cached_in_background(self, message_id: int) -> None:
+        item = self.get_media_by_id(message_id)
+        if not item:
+            return
+        file_name = str(item.get("file_name", "")) or f"{message_id}_video.mp4"
+        local_path = self.cache_dir / file_name
+        if local_path.exists():
+            item["is_cached"] = True
+            return
+
+        dl_lock = await self._get_dl_lock(file_name)
+        if dl_lock.locked():
+            return
+
+        async with dl_lock:
+            if local_path.exists():
+                item["is_cached"] = True
+                return
+            try:
+                message = await self.get_cached_message(message_id)
+                if not message:
+                    return
+                part_path = self.cache_dir / f"{file_name}.part"
+                downloaded = await asyncio.wait_for(
+                    self.client.download_media(message, file_name=str(part_path)),
+                    timeout=DOWNLOAD_TIMEOUT_SECONDS,
+                )
+                if downloaded and Path(downloaded).exists():
+                    Path(downloaded).replace(local_path)
+                    item["is_cached"] = True
+                    item["url"] = f"/media/{local_path.name}"
+                    self._save_index()
+                    logger.info(f"[CACHE] Cached video {message_id} to disk ({local_path.name})")
+            except Exception as e:
+                logger.debug(f"[CACHE] Background download failed for {message_id}: {e}")
+                with suppress(Exception):
+                    part_path = self.cache_dir / f"{file_name}.part"
+                    if part_path.exists():
+                        part_path.unlink()
 
     def _load_index_from_cache_files(self) -> None:
         # Fallback index path for fast UI boot when no JSON index exists yet.
@@ -873,7 +1084,50 @@ class TelegramGalleryService:
         
         logger.info(f"[CDN] Completed fetching CDN URLs for {len(items_needing_urls)} items")
 
+    def _get_thumb_lock(self, message_id: int) -> asyncio.Lock:
+        if not hasattr(self, "_thumb_locks"):
+            self._thumb_locks: Dict[int, asyncio.Lock] = {}
+        lock = self._thumb_locks.get(message_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._thumb_locks[message_id] = lock
+            if len(self._thumb_locks) > 500:
+                for k in list(self._thumb_locks.keys())[:100]:
+                    if not self._thumb_locks[k].locked():
+                        self._thumb_locks.pop(k, None)
+        return lock
+
+    def _get_thumb_sem(self) -> asyncio.Semaphore:
+        if not hasattr(self, "_thumb_sem"):
+            self._thumb_sem = asyncio.Semaphore(12)
+        return self._thumb_sem
+
+    def _schedule_save_index(self) -> None:
+        """Debounce index writes onto a background thread so requests never stall on disk I/O."""
+        self._rebuild_indices()
+        if getattr(self, "_save_task", None) and not self._save_task.done():
+            return
+
+        async def _debounced_write():
+            await asyncio.sleep(1.5)
+            payload = {
+                "synced_at": self.last_sync_at,
+                "limit": self.last_sync_limit,
+                "full_sync": self.last_sync_full,
+                "items": list(self.media_index),
+                "last_error": self.last_sync_error,
+                "session_mode": self.session_mode,
+            }
+            data_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            await asyncio.to_thread(self.index_path.write_text, data_str, "utf-8")
+
+        try:
+            self._save_task = asyncio.create_task(_debounced_write())
+        except RuntimeError:
+            self._save_index()
+
     def _save_index(self) -> None:
+        self._rebuild_indices()
         payload = {
             "synced_at": self.last_sync_at,
             "limit": self.last_sync_limit,
@@ -882,7 +1136,7 @@ class TelegramGalleryService:
             "last_error": self.last_sync_error,
             "session_mode": self.session_mode,
         }
-        self.index_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.index_path.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
     def _scrub_blocked_ai_titles(self) -> None:
         if not self.media_index:
@@ -1324,18 +1578,16 @@ class TelegramGalleryService:
                         if cached_video:
                             downloaded_thumb = await self._generate_video_thumb_ffmpeg(cached_video, thumb_path, message_id)
                             if downloaded_thumb and downloaded_thumb.exists():
-                                for idx, i in enumerate(self.media_index):
-                                    if int(i.get("message_id", 0)) == message_id:
-                                        self.media_index[idx]["thumb_url"] = f"/media/{downloaded_thumb.name}"
-                                        self.media_index[idx]["thumb_unavailable"] = False
-                                        break
+                                target = self.get_media_by_id(message_id)
+                                if target:
+                                    target["thumb_url"] = f"/media/{downloaded_thumb.name}"
+                                    target["thumb_unavailable"] = False
                                 return True
 
-                        for idx, i in enumerate(self.media_index):
-                            if int(i.get("message_id", 0)) == message_id:
-                                self.media_index[idx]["thumb_url"] = "/assets/video-placeholder.svg"
-                                self.media_index[idx]["thumb_unavailable"] = True
-                                break
+                        target = self.get_media_by_id(message_id)
+                        if target:
+                            target["thumb_url"] = "/assets/video-placeholder.svg"
+                            target["thumb_unavailable"] = True
                         if CDN_ONLY_MODE:
                             logger.info(f"[THUMB] Video thumb unavailable in CDN mode for {message_id} (using placeholder)")
                         else:
@@ -1371,27 +1623,39 @@ class TelegramGalleryService:
                                 try:
                                     await self.client.download_media(media_obj, file_name=str(thumb_path))
                                     await self._optimize_thumbnail(thumb_path)
-                                    if thumb_path.exists():
-                                        for idx, i in enumerate(self.media_index):
-                                            if int(i.get("message_id", 0)) == message_id:
-                                                self.media_index[idx]["thumb_url"] = f"/media/{thumb_path.name}"
-                                                break
+                                    if thumb_path.exists() and thumb_path.stat().st_size > 0:
+                                        target = self.get_media_by_id(message_id)
+                                        if target:
+                                            target["thumb_url"] = f"/media/{thumb_path.name}"
+                                            target["thumb_unavailable"] = False
                                         return True
                                 except Exception as e:
                                     logger.warning(f"[THUMB] Failed to download image thumb {message_id}: {e}")
+                        # Mark corrupt/missing image thumb as unavailable so worker never infinite-loops on it
+                        target = self.get_media_by_id(message_id)
+                        if target:
+                            target["thumb_url"] = "/assets/video-placeholder.svg"
+                            target["thumb_unavailable"] = True
                 except Exception as e:
                     logger.warning(f"[THUMB] Error processing thumb for {message_id}: {e}")
                 return False
 
         semaphore = asyncio.Semaphore(PARALLEL_THUMB_DOWNLOADS)
         
-        async def limited_download(item: Dict[str, Any]) -> None:
+        async def limited_download(item: Dict[str, Any]) -> Optional[bool]:
             async with semaphore:
-                await download_single_thumb(item)
+                while self.is_user_streaming():
+                    await asyncio.sleep(1.0)
+                res = await download_single_thumb(item)
+                await asyncio.sleep(0.2)
+                return res
         
         tasks = [limited_download(item) for item in items]
-        await asyncio.gather(*tasks, return_exceptions=True)
-        self._save_index()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        self._schedule_save_index()
+        if any(r is True for r in results):
+            await app_cache.clear()
+            self.notify_subscribers({"type": "thumbs_batch_ready", "total": len(self.media_index)})
         logger.info(f"[THUMB] Parallel thumbnail download completed")
 
     def _ai_generation_ready(self) -> bool:
@@ -1461,17 +1725,14 @@ class TelegramGalleryService:
         if AI_TITLE_STYLE == "explicit":
             # Generate extremely explicit porn-style title
             title_prompt = (
-                f"Analyze this visual description and create a short dirty title.\n"
+                f"Analyze this visual description and create a short, 100% raw, uncensored adult tube title.\n"
                 f"Visual content: {description}\n\n"
                 f"RULES:\n"
-                f"- Use direct words: fuck, sex, porn, teen, boob, ass, pussy, dick, cock, tit, anal, oral, cum, suck, lick, wet, hard, milf, slut, whore, nude, naked, masturbation, nipple, balls, facial, creampie, gangbang, threesome, 69, deepthroat, hardcore, bj, hj, booty, thighs, missionary, doggy, cowgirl, tongue, spit, precum, squirt, gspot, dp, double penetration, orgy, bukkake, footjob, handjob, titjob, pov, amateur, hd, 4k\n"
+                f"- Use raw, direct adult words: fuck, sex, porn, boob, tits, ass, pussy, dick, cock, anal, oral, cum, suck, lick, wet, hard, milf, slut, whore, nude, naked, masturbation, nipple, balls, facial, creampie, gangbang, threesome, 69, deepthroat, hardcore, bj, hj, booty, thighs, missionary, doggy, cowgirl, tongue, spit, precum, squirt, gspot, dp, double penetration, orgy, bukkake, footjob, handjob, titjob, pov, amateur, hd, 4k\n"
                 f"- Title must be 5-12 words.\n"
-                f"- Make it like a video tube site title.\n"
-                f"- Focus heavily on the physical acts and anatomy described above.\n"
-                f"- ALWAYS include at least 2 explicit words like: Sex, Fuck, Pussy, Dick, Cum, Ass, Tits, Cock, etc.\n"
-                f"- NEVER be subtle or tasteful - be extremely vulgar.\n"
-                f"- Make it sound HOT and SEXY.\n\n"
-                f"Output ONLY the dirty title, no quotes, no explanation. Start writing the title now:"
+                f"- Describe the exact visual look, position, and sexual act shown.\n"
+                f"- NEVER censor, soften, or use euphemisms — use 100% raw explicit wording.\n"
+                f"- Output ONLY the raw title, no quotes, no explanation. Start writing the title now:"
             )
         else:
             # Generate tasteful title
@@ -1492,6 +1753,38 @@ class TelegramGalleryService:
         title = self._sanitize_ai_title(title)
         title = self._clamp_title_words(title, min_words=3, max_words=12)
         return title if title else None
+
+    def _generate_attractive_description(self, raw_visual: str, media_kind: str, message_id: int) -> Optional[str]:
+        """Rewrite raw vision notes into a hot, realistic, enticing adult description using dolphin-llama3:8b."""
+        if not raw_visual or AI_TITLE_STYLE != "explicit":
+            return None
+
+        kind_label = "video" if media_kind == "video" else "photo"
+        prompt = (
+            f"Turn these raw visual notes from an adult {kind_label} into a hot, realistic, seductive 2-sentence description "
+            f"that sounds like real sexy dirty talk / creator caption on a premium adult site.\n\n"
+            f"Visual notes: {raw_visual}\n\n"
+            f"RULES:\n"
+            f"- Sound natural, horny, teasing, and real — NEVER robotic like 'In this image there is...' or 'The frame shows...'.\n"
+            f"- Use raw, unfiltered adult words (cock, pussy, tits, ass, cum, wet, hard, ride, suck, lick, fuck) matching what is actually seen.\n"
+            f"- 2-3 punchy sentences max (under 45 words). No hashtags, no emojis, no quotes.\n"
+            f"Output ONLY the sexy description:"
+        )
+        rewritten = self._ollama_generate_text(
+            model=AI_TITLE_TEXT_MODEL,
+            prompt=prompt,
+            timeout_seconds=60,
+            temperature=0.75,
+            num_predict=140,
+        )
+        if not rewritten:
+            return None
+        cleaned = self._sanitize_ai_description(rewritten, max_chars=450)
+        if not cleaned or len(cleaned) < 20 or self._looks_like_refusal_text(cleaned):
+            return None
+        if self._contains_blocked_title_terms(cleaned):
+            return None
+        return cleaned
 
     @staticmethod
     def _extract_json_object(value: str) -> Optional[Dict[str, Any]]:
@@ -1987,7 +2280,14 @@ class TelegramGalleryService:
             self._ollama_models_cached_at = now
         return set(self._ollama_models_cache)
 
-    def _ollama_generate_text(self, model: str, prompt: str, timeout_seconds: int) -> Optional[str]:
+    def _ollama_generate_text(
+        self,
+        model: str,
+        prompt: str,
+        timeout_seconds: int,
+        temperature: Optional[float] = None,
+        num_predict: Optional[int] = None,
+    ) -> Optional[str]:
         if not model:
             return None
         payload = {
@@ -1996,8 +2296,8 @@ class TelegramGalleryService:
             "stream": False,
             "options": {
                 # A bit more variety in explicit mode, while staying readable.
-                "temperature": 0.55 if AI_TITLE_STYLE == "explicit" else 0.35,
-                "num_predict": 56,
+                "temperature": temperature if temperature is not None else (0.55 if AI_TITLE_STYLE == "explicit" else 0.35),
+                "num_predict": num_predict if num_predict is not None else 56,
             },
         }
         data = json.dumps(payload).encode("utf-8")
@@ -2061,7 +2361,7 @@ class TelegramGalleryService:
             "REWRITE into EXTREME porn-site style title - NO LIMITS. "
             "Plain text only, 5-12 words, no emojis, no hashtags, no quotes. "
             "Focus heavily on the physical acts and anatomy described.\n"
-            "Use EXTREME dirty words: fuck, cum, pussy, dick, cock, ass, anal, tit, boob, MILF, teen, wet, hard, oral, suck, lick, balls, cumshot, facial, creampie, gangbang, threesome, 69, deepthroat, hardcore, slut, bj, hj, etc. "
+            "Use EXTREME dirty words: fuck, cum, pussy, dick, cock, ass, anal, tit, boob, MILF, wet, hard, oral, suck, lick, balls, cumshot, facial, creampie, gangbang, threesome, 69, deepthroat, hardcore, slut, bj, hj, etc. "
             "For videos, include action verbs: fuck, suck, lick, ride, pound, thrust, cream, etc. "
             "Make it like xvideos/xnxx/pornhub premium titles. "
             "Be extremely vulgar and sexually explicit. "
@@ -2120,12 +2420,18 @@ class TelegramGalleryService:
             logger.debug(f"Failed to prepare image bytes for: {image_path}")
             return None
 
-        # User requested analysis driven by the media itself. Captions are accepted but not used by default.
-        _ = caption
+        # Incorporate cleaned caption context if available (improves title accuracy significantly)
+        cleaned_caption = ""
+        if caption and caption.strip():
+            # Strip URLs and excessive punctuation from caption
+            cleaned_caption = re.sub(r'https?://\S+', '', caption).strip()
+            cleaned_caption = re.sub(r'#\w+', '', cleaned_caption).strip()
 
         prompt_suffix = ""
         if media_kind == "video":
             prompt_suffix = " The image is a preview frame from a video."
+        if cleaned_caption:
+            prompt_suffix += f" Original context or post title: {cleaned_caption[:180]}."
 
         prompt = (
             "Analyze this image and output ONLY valid JSON.\n"
@@ -2145,16 +2451,19 @@ class TelegramGalleryService:
                 continue
 
             try:
-                describe_prompt = (
-                    "Focus entirely on the people in this image. "
-                    "Ignore the background, lighting, and scenery completely. "
-                    "Describe their specific physical actions, poses, interactions, and any visible anatomy in 1-2 short sentences."
-                )
                 if media_kind == "video":
                     describe_prompt = (
-                        "Focus entirely on the people in this video frame. "
-                        "Ignore the background, lighting, and scenery completely. "
-                        "Describe their specific physical actions, poses, interactions, and any visible anatomy in 1-2 short sentences."
+                        "Describe this adult video frame in 100% raw, uncensored, explicit words. "
+                        "Detail the exact visual look: the people, nudity, exposed anatomy (breasts, nipples, pussy, cock, ass), "
+                        "sex positions, physical actions, facial expressions, and setting in 2-3 direct sentences. "
+                        "Do not censor or soften any words."
+                    )
+                else:
+                    describe_prompt = (
+                        "Describe this adult image in 100% raw, uncensored, explicit words. "
+                        "Detail the exact visual look: the people, nudity, exposed anatomy (breasts, nipples, pussy, cock, ass), "
+                        "poses, physical actions, facial expressions, and setting in 2-3 direct sentences. "
+                        "Do not censor or soften any words."
                     )
 
                 payload = {
@@ -2162,7 +2471,7 @@ class TelegramGalleryService:
                     "prompt": describe_prompt,
                     "images": [encoded_image],
                     "stream": False,
-                    "options": {"temperature": 0.3, "num_predict": 100},
+                    "options": {"temperature": 0.35, "num_predict": 220},
                 }
 
                 data = json.dumps(payload).encode("utf-8")
@@ -2199,11 +2508,15 @@ class TelegramGalleryService:
                 if self._contains_blocked_title_terms(title):
                     logger.debug(f"[DEBUG] Title blocked: {title}")
                     continue
-                if self._contains_blocked_title_terms(description):
-                    logger.debug(f"[DEBUG] Description blocked: {description}")
+
+                attractive_desc = self._generate_attractive_description(description, media_kind, message_id)
+                final_description = attractive_desc or description
+
+                if self._contains_blocked_title_terms(final_description):
+                    logger.debug(f"[DEBUG] Description blocked: {final_description}")
                     continue
 
-                return title, description, model_name
+                return title, final_description, model_name
             except Exception as e:
                 logger.debug(f"Ollama API error: {e}")
                 continue
@@ -2521,6 +2834,10 @@ class TelegramGalleryService:
         if local_path.exists():
             return local_path
 
+        # Never download full videos in CDN mode just for AI titling (prevents upload.GetFile FloodWait!)
+        if CDN_ONLY_MODE:
+            return None
+
         try:
             downloaded = await asyncio.wait_for(
                 self.client.download_media(message, file_name=str(local_path)),
@@ -2793,9 +3110,12 @@ class TelegramGalleryService:
             max_attempts = max(batch, min(len(candidates), batch * 4))
 
             for item in candidates:
+                if self.is_user_streaming():
+                    break
                 if generated >= batch or attempts >= max_attempts:
                     break
                 attempts += 1
+                await asyncio.sleep(0.25)
                 try:
                     title = await self._generate_ai_title_for_item(item, mode=mode)
                 except Exception as e:
@@ -3045,7 +3365,7 @@ class TelegramGalleryService:
         if limit is not None:
             limit = max(1, limit)
 
-        if not self._started:
+        if not self._started or not getattr(self.client, "is_connected", False):
             try:
                 await asyncio.wait_for(self.start(), timeout=SERVICE_START_TIMEOUT_SECONDS)
             except TimeoutError as exc:
@@ -3059,142 +3379,181 @@ class TelegramGalleryService:
             items: List[Dict[str, Any]] = []
             messages_map: Dict[int, Any] = {}
             skipped_timeouts = 0
-            existing_items_by_id = {int(x.get("message_id", 0)): x for x in self.media_index}
+            if not self._media_by_id and self.media_index:
+                self._rebuild_indices()
+            existing_items_by_id = self._media_by_id
+            prev_total = len(self.media_index)
+            used_incremental_delta = False
+            no_changes_short_circuit = False
 
             async def collect_history() -> None:
-                nonlocal skipped_timeouts
-                history_kwargs: Dict[str, int] = {}
-                if limit is not None:
-                    history_kwargs["limit"] = limit
+                nonlocal skipped_timeouts, used_incremental_delta, no_changes_short_circuit
+                current_offset_id = 0
+                retries = 0
+                max_retries = 8
+                total_processed = 0
+                batch_index = 0
 
-                async for message in self.client.get_chat_history(CHAT_ID, **history_kwargs):
-                    media_tuple = self._extract_media(message)
-                    if not media_tuple:
+                while True:
+                    if limit is not None and total_processed >= limit:
+                        break
+                    batch_size = min(100, limit - total_processed) if limit is not None else 100
+                    batch = []
+                    try:
+                        async for message in self.client.get_chat_history(
+                            CHAT_ID,
+                            limit=batch_size,
+                            offset_id=current_offset_id,
+                        ):
+                            batch.append(message)
+                        retries = 0
+                    except RPCError as exc:
+                        if "BOT_METHOD_INVALID" in str(exc):
+                            raise
+                        if "flood" in str(exc).lower():
+                            wait_s = getattr(exc, "value", 5)
+                            logger.warning(f"[SYNC] Flood wait {wait_s}s, pausing...")
+                            await asyncio.sleep(wait_s + 1)
+                            continue
+                        retries += 1
+                        logger.warning(f"[SYNC] Telegram error ({exc}), retry {retries}/{max_retries}...")
+                        if retries >= max_retries:
+                            break
+                        await asyncio.sleep(2 * retries)
+                        continue
+                    except Exception as exc:
+                        retries += 1
+                        logger.warning(f"[SYNC] Connection error ({exc}), retry {retries}/{max_retries}...")
+                        if retries >= max_retries:
+                            break
+                        await asyncio.sleep(2 * retries)
                         continue
 
-                    media_kind, media_obj, mime_type, ext = media_tuple
-                    local_name = f"{message.id}_{media_kind}{ext}"
-                    local_path = self.cache_dir / local_name
+                    if not batch:
+                        break  # Reached the very beginning of the chat!
 
-                    if force_redownload and local_path.exists():
-                        local_path.unlink(missing_ok=True)
+                    batch_new_count = 0
+                    for message in batch:
+                        media_tuple = self._extract_media(message)
+                        if not media_tuple:
+                            continue
 
-                    is_cached = local_path.exists()
+                        self.cache_message_obj(int(message.id), message)
+                        if int(message.id) not in existing_items_by_id:
+                            batch_new_count += 1
 
-                    msg_date = message.date
-                    if msg_date and msg_date.tzinfo is None:
-                        msg_date = msg_date.replace(tzinfo=timezone.utc)
+                        media_kind, media_obj, mime_type, ext = media_tuple
+                        local_name = f"{message.id}_{media_kind}{ext}"
+                        local_path = self.cache_dir / local_name
 
-                    # In CDN mode, we stream through /api/file/{id} directly
-                    # Otherwise we use the local URL if cached, or /api/file/{id} to demand download
-                    cdn_url: Optional[str] = ""
-                    
-                    if is_cached:
-                        item_url = f"/media/{local_name}"
-                    else:
-                        item_url = f"/api/file/{message.id}"
+                        if force_redownload and local_path.exists():
+                            local_path.unlink(missing_ok=True)
 
-                    media_size = getattr(media_obj, "file_size", None)
-                    if media_size is None:
-                        media_size = local_path.stat().st_size if local_path.exists() else 0
-                    existing_item = existing_items_by_id.get(int(message.id), {})
-                    is_new_item = int(message.id) not in existing_items_by_id
-                    existing_ai_title = str(existing_item.get("ai_title", "")).strip()
-                    if existing_ai_title and is_default_media_title(existing_ai_title):
-                        existing_ai_title = ""
-                    elif existing_ai_title and self._contains_blocked_title_terms(existing_ai_title):
-                        existing_ai_title = ""
-                    existing_ai_description = str(existing_item.get("ai_description", "")).strip()
-                    if existing_ai_description and self._contains_blocked_title_terms(existing_ai_description):
-                        existing_ai_description = ""
-                    # Self-heal old records where fallback metadata exists but field is blank.
-                    if not existing_ai_title and str(existing_item.get("ai_title_model", "")).strip().lower() == "fallback":
-                        existing_ai_title = self._fallback_ai_title(media_kind, seed=int(message.id))
-                    if not existing_ai_description and str(existing_item.get("ai_description_model", "")).strip().lower() == "fallback":
-                        existing_ai_description = self._fallback_ai_description(media_kind, seed=int(message.id))
+                        is_cached = local_path.exists()
 
-                    thumb_url: Optional[str]
-                    thumb_unavailable = bool(existing_item.get("thumb_unavailable", False)) if media_kind == "video" else False
-                    if media_kind == "image":
-                        cached_img_thumb = self._image_thumb_path(message.id)
-                        if cached_img_thumb.exists():
-                            thumb_url = f"/media/{cached_img_thumb.name}"
+                        msg_date = message.date
+                        if msg_date and msg_date.tzinfo is None:
+                            msg_date = msg_date.replace(tzinfo=timezone.utc)
+
+                        cdn_url: Optional[str] = ""
+                        if is_cached:
+                            item_url = f"/media/{local_name}"
                         else:
-                            thumb_url = f"/api/thumb/{message.id}/image"
-                    else:
-                        cached_thumb = self._thumb_url_if_cached(message.id)
-                        if cached_thumb:
-                            thumb_url = cached_thumb
-                            thumb_unavailable = False
-                        elif self._pick_best_thumb(media_obj):
-                            thumb_url = f"/api/thumb/{message.id}"
-                            thumb_unavailable = False
+                            item_url = f"/api/file/{message.id}"
+
+                        media_size = getattr(media_obj, "file_size", None)
+                        if media_size is None:
+                            media_size = local_path.stat().st_size if local_path.exists() else 0
+                        existing_item = existing_items_by_id.get(int(message.id), {})
+                        existing_ai_title = str(existing_item.get("ai_title", "")).strip()
+                        if existing_ai_title and is_default_media_title(existing_ai_title):
+                            existing_ai_title = ""
+                        elif existing_ai_title and self._contains_blocked_title_terms(existing_ai_title):
+                            existing_ai_title = ""
+                        existing_ai_description = str(existing_item.get("ai_description", "")).strip()
+                        if existing_ai_description and self._contains_blocked_title_terms(existing_ai_description):
+                            existing_ai_description = ""
+                        # Self-heal old records where fallback metadata exists but field is blank.
+                        if not existing_ai_title and str(existing_item.get("ai_title_model", "")).strip().lower() == "fallback":
+                            existing_ai_title = self._fallback_ai_title(media_kind, seed=int(message.id))
+                        if not existing_ai_description and str(existing_item.get("ai_description_model", "")).strip().lower() == "fallback":
+                            existing_ai_description = self._fallback_ai_description(media_kind, seed=int(message.id))
+
+                        thumb_url: Optional[str]
+                        thumb_unavailable = bool(existing_item.get("thumb_unavailable", False)) if media_kind == "video" else False
+                        if media_kind == "image":
+                            cached_img_thumb = self._image_thumb_path(message.id)
+                            if cached_img_thumb.exists():
+                                thumb_url = f"/media/{cached_img_thumb.name}"
+                            else:
+                                thumb_url = f"/api/thumb/{message.id}/image"
                         else:
-                            thumb_url = "/assets/video-placeholder.svg"
+                            cached_thumb = self._thumb_url_if_cached(message.id)
+                            if cached_thumb:
+                                thumb_url = cached_thumb
+                                thumb_unavailable = False
+                            elif self._pick_best_thumb(media_obj):
+                                thumb_url = f"/api/thumb/{message.id}"
+                                thumb_unavailable = False
+                            else:
+                                thumb_url = "/assets/video-placeholder.svg"
 
-                    # Immediately generate thumbnail if not exists (for both images and videos)
-                    if media_kind == "image":
-                        img_thumb_path = self._image_thumb_path(message.id)
-                        if not img_thumb_path.exists() and local_path.exists():
-                            try:
-                                import shutil
-                                shutil.copy2(local_path, img_thumb_path)
-                                await self._optimize_thumbnail(img_thumb_path)
-                                if img_thumb_path.exists():
-                                    thumb_url = f"/media/{img_thumb_path.name}"
-                            except Exception as e:
-                                logger.warning(f"[THUMB] Failed to create image thumb for {message.id}: {e}")
-                                thumb_url = item_url  # Fallback to full image
-                    elif media_kind == "video":
-                        video_thumb_path = self._thumb_path(message.id)
-                        if not video_thumb_path.exists():
-                            # Try to generate from cached video
-                            cached_video = self._find_video_file(message.id)
-                            if cached_video:
-                                try:
-                                    await self._generate_video_thumb_ffmpeg(cached_video, video_thumb_path, message.id)
-                                    if video_thumb_path.exists():
-                                        thumb_url = f"/media/{video_thumb_path.name}"
-                                        thumb_unavailable = False
-                                except Exception as e:
-                                    logger.warning(f"[THUMB] Failed to create video thumb for {message.id}: {e}")
-                                    thumb_url = "/assets/video-placeholder.svg"
+                        item = {
+                            "message_id": message.id,
+                            "media_kind": media_kind,
+                            "file_name": local_name,
+                            "url": item_url,
+                            "cdn_url": cdn_url or "",
+                            "thumb_url": thumb_url,
+                            "thumb_unavailable": thumb_unavailable,
+                            "mime_type": mime_type,
+                            "size": int(media_size or 0),
+                            "is_cached": is_cached,
+                            "width": getattr(media_obj, "width", None),
+                            "height": getattr(media_obj, "height", None),
+                            "duration": getattr(media_obj, "duration", None),
+                            "caption": (message.caption or "").strip(),
+                            "ai_title": existing_ai_title,
+                            "ai_description": existing_ai_description,
+                            "ai_title_style": str(existing_item.get("ai_title_style", "")).strip(),
+                            "ai_title_model": str(existing_item.get("ai_title_model", "")).strip(),
+                            "ai_title_generated_at": existing_item.get("ai_title_generated_at"),
+                            "ai_title_is_fallback": bool(existing_item.get("ai_title_is_fallback")),
+                            "ai_description_model": str(existing_item.get("ai_description_model", "")).strip(),
+                            "ai_description_generated_at": existing_item.get("ai_description_generated_at"),
+                            "date": (msg_date or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(),
+                            "timestamp": int((msg_date or datetime.now(timezone.utc)).timestamp()),
+                            "file_type": media_kind,
+                            "file_size": int(media_size or 0),
+                        }
+                        self._ensure_item_ai_fields(item)
+                        messages_map[message.id] = message
+                        
+                        if process_ai_realtime and self._ai_title_needs_generation(item, mode="missing"):
+                            self._enqueue_ai_title(int(message.id))
 
-                    item = {
-                        "message_id": message.id,
-                        "media_kind": media_kind,
-                        "file_name": local_name,
-                        "url": item_url,
-                        "cdn_url": cdn_url or "",
-                        "thumb_url": thumb_url,
-                        "thumb_unavailable": thumb_unavailable,
-                        "mime_type": mime_type,
-                        "size": int(media_size or 0),
-                        "is_cached": is_cached,
-                        "width": getattr(media_obj, "width", None),
-                        "height": getattr(media_obj, "height", None),
-                        "duration": getattr(media_obj, "duration", None),
-                        "caption": (message.caption or "").strip(),
-                        "ai_title": existing_ai_title,
-                        "ai_description": existing_ai_description,
-                        "ai_title_style": str(existing_item.get("ai_title_style", "")).strip(),
-                        "ai_title_model": str(existing_item.get("ai_title_model", "")).strip(),
-                        "ai_title_generated_at": existing_item.get("ai_title_generated_at"),
-                        "ai_title_is_fallback": bool(existing_item.get("ai_title_is_fallback")),
-                        "ai_description_model": str(existing_item.get("ai_description_model", "")).strip(),
-                        "ai_description_generated_at": existing_item.get("ai_description_generated_at"),
-                        "date": (msg_date or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(),
-                        "timestamp": int((msg_date or datetime.now(timezone.utc)).timestamp()),
-                        "file_type": media_kind,
-                        "file_size": int(media_size or 0),
-                    }
-                    self._ensure_item_ai_fields(item)
-                    messages_map[message.id] = message
-                    
-                    if process_ai_realtime and self._ai_title_needs_generation(item, mode="missing"):
-                        self._enqueue_ai_title(int(message.id))
+                        items.append(item)
 
-                    items.append(item)
+                    total_processed += len(batch)
+                    current_offset_id = batch[-1].id
+                    batch_index += 1
+
+                    # Fast delta short-circuit:
+                    # 1) In live sync (limit != None), if the top batch has 0 new media IDs, exit immediately with 0 disk/CPU work.
+                    # 2) In startup sync (limit is None), if we already have a full index on disk and hit a batch with 0 new media IDs,
+                    #    stop scanning historical messages and merge the delta.
+                    if not force_redownload and existing_items_by_id and batch_new_count == 0:
+                        if limit is not None and batch_index == 1:
+                            no_changes_short_circuit = True
+                            return
+                        if limit is None and self.last_sync_full:
+                            used_incremental_delta = True
+                            return
+
+                    # Periodically save batch to index so UI sees new items immediately
+                    if len(items) > 0 and len(items) % 100 == 0:
+                        self.media_index = self._merge_partial_items(items) if self.media_index else list(items)
+                        self._schedule_save_index()
 
             try:
                 if limit is None:
@@ -3239,25 +3598,39 @@ class TelegramGalleryService:
                 self._save_index()
                 raise HTTPException(status_code=502, detail=self.last_sync_error) from exc
             except Exception as exc:
-                self.last_sync_error = f"Sync failed: {exc}"
+                self.last_sync_error = f"Sync interrupted: {exc}"
+                if items:
+                    items.sort(key=lambda item: item["message_id"], reverse=True)
+                    if self.media_index:
+                        self.media_index = self._merge_partial_items(items)
+                    else:
+                        self.media_index = items
+                    self.last_sync_at = datetime.now(timezone.utc).isoformat()
                 self._save_index()
                 raise HTTPException(status_code=500, detail=self.last_sync_error) from exc
 
+            if no_changes_short_circuit:
+                self.last_sync_at = datetime.now(timezone.utc).isoformat()
+                return self.media_index
+
             items.sort(key=lambda item: item["message_id"], reverse=True)
 
-            if limit is None:
+            if limit is None and not used_incremental_delta:
                 self.media_index = items
                 self.last_sync_limit = len(items)
                 self.last_sync_full = True
             else:
-                # Always merge to preserve existing items not in the new batch
+                # Always merge to preserve existing items not in the new/delta batch
                 if self.media_index:
                     self.media_index = self._merge_partial_items(items)
                 else:
                     self.media_index = items
-                self.last_sync_limit = max(self.last_sync_limit, int(limit))
-                # Partial sync never guarantees full coverage unless we've done a full sync
-                self.last_sync_full = self.last_sync_full and len(self.media_index) > 0
+                if limit is None and used_incremental_delta:
+                    self.last_sync_limit = len(self.media_index)
+                    self.last_sync_full = True
+                else:
+                    self.last_sync_limit = max(self.last_sync_limit, int(limit or 0))
+                    self.last_sync_full = self.last_sync_full and len(self.media_index) > 0
             self.last_sync_at = datetime.now(timezone.utc).isoformat()
             if skipped_timeouts:
                 self.last_sync_error = (
@@ -3266,17 +3639,24 @@ class TelegramGalleryService:
                 )
             else:
                 self.last_sync_error = None
-            self._save_index()
+            self._schedule_save_index()
 
-            # Download thumbnails in parallel in background - process ALL items
+            if len(self.media_index) != prev_total:
+                await app_cache.clear()
+                self.notify_subscribers({
+                    "type": "sync",
+                    "total": len(self.media_index),
+                    "latest_message_id": latest_message_id(self.media_index),
+                })
+
+            # Only warm thumbnails immediately for newly synced items (up to 24) to avoid upload.GetFile FloodWait
             items_needing_thumbs = [
-                item for item in self.media_index
+                item for item in items[:24]
                 if (item.get("media_kind") == "video" and not item.get("thumb_unavailable", False) and not self._resolve_video_thumb_path(int(item["message_id"])).exists())
                 or (item.get("media_kind") == "image" and not self._image_thumb_path(int(item["message_id"])).exists())
             ]
             if items_needing_thumbs and messages_map:
-                # Process up to 200 thumbnails at a time
-                asyncio.create_task(self._download_thumbs_parallel(items_needing_thumbs[:200], messages_map))
+                asyncio.create_task(self._download_thumbs_parallel(items_needing_thumbs, messages_map))
 
             return self.media_index
 
@@ -3317,23 +3697,13 @@ async def lifespan(_: FastAPI):
         except ValueError:
             startup_limit = DEFAULT_SYNC_LIMIT
         try:
-            # First sync all media
+            # Fast incremental delta sync on startup — do NOT run bulk full-vault ffmpeg/AI downloads here
+            # so Telegram's upload.GetFile rate limit remains 100% free for instant user streaming!
             await service.sync_group_media(limit=startup_limit, force_redownload=False, process_ai_realtime=True)
-            
-            # Then process ALL remaining items without AI titles (including existing ones)
-            logger.info("[STARTUP] Processing all existing items without AI titles...")
-            await service.process_all_untitled_media_fully(max_items=None, per_item_timeout=120)
-            logger.info("[STARTUP] All AI titles processed!")
-            
-            # In CDN mode, fetch CDN URLs for existing items that don't have them
-            if CDN_ONLY_MODE:
-                logger.info("[STARTUP] Fetching CDN URLs for existing items...")
-                await service.fetch_cdn_urls_for_all()
-                logger.info("[STARTUP] CDN URL fetch complete!")
         except HTTPException:
             pass
         except Exception as e:
-            logger.error(f"[STARTUP] Error during sync/AI processing: {e}")
+            logger.error(f"[STARTUP] Error during sync: {e}")
 
     async def run_live_sync() -> None:
         if not LIVE_SYNC_ENABLED:
@@ -3362,24 +3732,26 @@ async def lifespan(_: FastAPI):
             await asyncio.sleep(LIVE_SYNC_SECONDS)
 
     async def run_thumbnail_worker() -> None:
-        """Background worker to continuously generate thumbnails for all items."""
-        await asyncio.sleep(5)  # Wait for startup to complete
+        """Background worker to gently generate missing thumbnails without triggering Telegram FloodWait."""
+        await asyncio.sleep(20)  # Let user traffic settle on startup
         
         while True:
             try:
-                if not service._started or not service.media_index:
-                    await asyncio.sleep(10)
+                if not service._started or not service.media_index or service.is_user_streaming():
+                    await asyncio.sleep(5)
                     continue
                 
-                # Find items needing thumbnails
+                # Find items needing thumbnails (skipping any marked thumb_unavailable)
                 items_needing_thumbs = []
                 for item in service.media_index:
+                    if item.get("thumb_unavailable", False):
+                        continue
                     msg_id = int(item.get("message_id", 0))
                     media_kind = str(item.get("media_kind", ""))
                     
                     if media_kind == "video":
                         thumb_path = service._resolve_video_thumb_path(msg_id)
-                        if not item.get("thumb_unavailable", False) and not thumb_path.exists():
+                        if not thumb_path.exists():
                             items_needing_thumbs.append(item)
                     elif media_kind == "image":
                         thumb_path = service._image_thumb_path(msg_id)
@@ -3387,19 +3759,32 @@ async def lifespan(_: FastAPI):
                             items_needing_thumbs.append(item)
                 
                 if items_needing_thumbs:
-                    # Process up to 100 at a time
-                    items_to_process = items_needing_thumbs[:100]
+                    # Gentle batch of 6 items with 1s spacing so upload.GetFile NEVER triggers FloodWait
+                    items_to_process = items_needing_thumbs[:6]
                     
-                    # Get messages for these items
+                    # Batch-fetch messages in ONE single Telegram RPC (up to 200 IDs) instead of sequential N calls
                     messages_map: Dict[int, Any] = {}
+                    missing_ids: List[int] = []
                     for item in items_to_process:
                         msg_id = int(item.get("message_id", 0))
-                        if msg_id not in messages_map:
-                            try:
-                                message = await service.client.get_messages(CHAT_ID, msg_id)
-                                messages_map[msg_id] = message
-                            except Exception:
-                                pass
+                        if msg_id <= 0 or msg_id in messages_map:
+                            continue
+                        warm = service._get_warm_message(msg_id)
+                        if warm is not None:
+                            messages_map[msg_id] = warm
+                        else:
+                            missing_ids.append(msg_id)
+
+                    if missing_ids:
+                        try:
+                            fetched = await service.client.get_messages(CHAT_ID, missing_ids)
+                            batch_msgs = fetched if isinstance(fetched, list) else ([fetched] if fetched else [])
+                            for m in batch_msgs:
+                                if m and not getattr(m, "empty", False):
+                                    service.cache_message_obj(int(m.id), m)
+                                    messages_map[int(m.id)] = m
+                        except Exception:
+                            pass
                     
                     if messages_map:
                         await service._download_thumbs_parallel(items_to_process, messages_map)
@@ -3416,13 +3801,16 @@ async def lifespan(_: FastAPI):
         if not AI_TITLE_ENABLED:
             return
 
-        # Wait a bit so cache and live sync can warm first.
-        await asyncio.sleep(6)
+        # Let initial user browsing/streaming settle before background AI backfill begins.
+        await asyncio.sleep(25)
         
         consecutive_empty = 0
         idle_cycles = 0
         while True:
             try:
+                if service.is_user_streaming():
+                    await asyncio.sleep(3)
+                    continue
                 # Prefer quick, real-time titling for newly fetched media.
                 queue_len = len(service._ai_queue)  # noqa: SLF001 - internal queue for real-time prioritization
                 batch = AI_TITLE_BATCH_SIZE
@@ -3487,11 +3875,14 @@ async def lifespan(_: FastAPI):
                 # Don't block app startup; cached index can still render.
                 service.last_sync_error = f"Gallery session start unavailable: {exc}"
 
-        # Never block FastAPI startup on Telegram auth. If Telegram start is slow/hung,
-        # we still want /api/health and cached index endpoints to respond.
-        connect_task = asyncio.create_task(connect_gallery())
-        startup_sync_task = asyncio.create_task(run_startup_sync())
-        live_sync_task = asyncio.create_task(run_live_sync())
+        # Check if Telegram sync is enabled (can be disabled with TWA_SYNC_TELEGRAM=0 for fast offline/local mode)
+        sync_telegram_enabled = os.getenv("TWA_SYNC_TELEGRAM", "1").strip().lower() not in {"0", "false", "no", "off"}
+        if sync_telegram_enabled:
+            connect_task = asyncio.create_task(connect_gallery())
+            startup_sync_task = asyncio.create_task(run_startup_sync())
+            live_sync_task = asyncio.create_task(run_live_sync())
+        else:
+            logger.info("TWA_SYNC_TELEGRAM=0 — skipping Telegram user session and live sync. Serving from local database/cache.")
         ai_title_task = asyncio.create_task(run_ai_title_worker())
         thumbnail_task = asyncio.create_task(run_thumbnail_worker())
     except Exception as exc:
@@ -3531,7 +3922,48 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
-# CORS: allow all origins (required for serveo tunnel and other cross-origin access)
+class ApiVersionMiddleware:
+    """Pure ASGI middleware mapping /api/v1/* -> /api/* with zero video stream buffering."""
+
+    def __init__(self, app_inner) -> None:
+        self.app = app_inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path: str = scope.get("path", "")
+            if path == "/api/v1" or path.startswith("/api/v1/"):
+                rewritten = "/api" + path[7:]
+                scope = dict(scope)
+                scope["path"] = rewritten
+                if "raw_path" in scope:
+                    scope["raw_path"] = rewritten.encode("utf-8")
+
+        await self.app(scope, receive, send)
+
+
+class SelectiveGZipMiddleware:
+    """Apply GZip ONLY to JSON/text responses; never touch video/image or Range streams."""
+
+    _SKIP_PREFIXES = ("/api/file/", "/api/cdn/", "/api/thumb/", "/api/events", "/media/", "/assets/")
+
+    def __init__(self, app_inner, minimum_size: int = 1000) -> None:
+        self.raw_app = app_inner
+        self.gzip_app = GZipMiddleware(app_inner, minimum_size=minimum_size)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path: str = scope.get("path", "")
+            has_range = any(k.lower() == b"range" for k, _ in scope.get("headers", ()))
+            if has_range or path.startswith(self._SKIP_PREFIXES):
+                await self.raw_app(scope, receive, send)
+                return
+        await self.gzip_app(scope, receive, send)
+
+
+# Compress JSON API responses (>1 KB) while strictly bypassing video/Range streams
+app.add_middleware(SelectiveGZipMiddleware, minimum_size=1000)
+
+# CORS: allow all origins (required for Cloudflare tunnel and cross-origin Mini App access)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -3539,6 +3971,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Register /api/v1/* outer ASGI router so both /api/v1/* and /api/* resolve identically
+app.add_middleware(ApiVersionMiddleware)
 
 app.mount("/media", CachedStaticFiles(directory=str(service.cache_dir)), name="media")
 app.mount("/assets", CachedStaticFiles(directory=str(WEB_DIR / "public" / "assets")), name="assets")
@@ -3604,7 +4039,7 @@ def _stream_file_range(path: Path, start: int, end: int):
         f.seek(start)
         remaining = end - start + 1
         while remaining > 0:
-            chunk = f.read(min(65536, remaining))
+            chunk = f.read(min(262144, remaining))
             if not chunk:
                 break
             yield chunk
@@ -3678,7 +4113,7 @@ async def favicon() -> FileResponse:
 
 @app.get("/")
 async def index(request: Request) -> FileResponse:
-    await _auto_track(request, "/")
+    asyncio.create_task(_auto_track(request, "/"))
     response = FileResponse(WEB_DIR / "public" / "index.html")
     response.headers["Cache-Control"] = "no-cache"
     return response
@@ -3715,7 +4150,8 @@ def _require_visitors_password(request: Request) -> None:
         )
 
 
-# SPA routing - support client-side navigation for /visitors
+# SPA routing - support client-side navigation for /visitors and /admin
+@app.get("/admin", include_in_schema=False)
 @app.get("/visitors", include_in_schema=False)
 @app.get("/visitors.html", include_in_schema=False)
 @app.get("/visitors.hmtl", include_in_schema=False)
@@ -3737,8 +4173,172 @@ async def api_webapp_context(
     return resolve_webapp_context(init_data=init_data, user_agent=user_agent)
 
 
+_STREAM_SECRET = hashlib.sha256(
+    f"afterdark-stream:{BOT_TOKEN or 'fallback-secret'}".encode("utf-8")
+).digest()
+
+
+def _sign_stream_url(message_id: int, ttl: int = 7200) -> str:
+    """Generate a time-limited HMAC-SHA256 signed stream URL."""
+    exp = int(time.time()) + ttl
+    msg = f"{message_id}:{exp}".encode("utf-8")
+    sig = hmac.new(_STREAM_SECRET, msg, hashlib.sha256).hexdigest()[:32]
+    return f"/api/file/{message_id}?st={sig}&exp={exp}"
+
+
+def _verify_stream_token(message_id: int, st: Optional[str], exp: Optional[int]) -> bool:
+    """Verify HMAC-SHA256 stream token signature and expiry."""
+    if not st or exp is None:
+        return False
+    try:
+        exp_int = int(exp)
+    except (TypeError, ValueError):
+        return False
+    if exp_int < int(time.time()):
+        return False
+    msg = f"{message_id}:{exp_int}".encode("utf-8")
+    expected = hmac.new(_STREAM_SECRET, msg, hashlib.sha256).hexdigest()[:32]
+    return hmac.compare_digest(st, expected)
+
+
+@app.head("/api/file/{message_id}")
+@app.head("/api/cdn/{message_id}")
+async def api_file_head(
+    message_id: int,
+    request: Request,
+    st: Optional[str] = Query(default=None),
+    exp: Optional[int] = Query(default=None),
+) -> Response:
+    if not _verify_stream_token(message_id, st, exp):
+        raise HTTPException(status_code=403, detail="Direct download blocked")
+
+    item = service.get_media_by_id(message_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Media item not found")
+
+    is_video = str(item.get("media_kind") or item.get("file_type") or "").lower() == "video"
+    file_size = int(item.get("file_size") or item.get("size") or 0)
+    file_name = str(item.get("file_name", "")) or (f"{message_id}_video.mp4" if is_video else f"{message_id}_image.jpg")
+    mime_type = item.get("mime_type") or ("video/mp4" if is_video else "image/jpeg")
+
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f'inline; filename="{file_name}"',
+    }
+
+    range_header = request.headers.get("Range")
+    if range_header and file_size > 0:
+        start_byte = 0
+        end_byte = file_size - 1
+        m = re.search(r"bytes=(\d+)-(\d*)", range_header)
+        if m:
+            start_byte = int(m.group(1))
+            if m.group(2):
+                end_byte = int(m.group(2))
+        start_byte = max(0, min(start_byte, file_size - 1))
+        end_byte = max(start_byte, min(end_byte, file_size - 1))
+        bytes_to_serve = end_byte - start_byte + 1
+        headers["Content-Range"] = f"bytes {start_byte}-{end_byte}/{file_size}"
+        headers["Content-Length"] = str(bytes_to_serve)
+        return Response(content=b"", status_code=206, media_type=mime_type, headers=headers)
+
+    if file_size > 0:
+        headers["Content-Length"] = str(file_size)
+    return Response(content=b"", status_code=200, media_type=mime_type, headers=headers)
+
+
 @app.get("/api/file/{message_id}")
-async def api_file(message_id: int, request: Request) -> Response:
+async def api_file(
+    message_id: int,
+    request: Request,
+    st: Optional[str] = Query(default=None),
+    exp: Optional[int] = Query(default=None),
+) -> Response:
+    if not _verify_stream_token(message_id, st, exp):
+        raise HTTPException(status_code=403, detail="Direct download blocked")
+
+    item = service.get_media_by_id(message_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Media item not found")
+
+    is_video = str(item.get("media_kind") or item.get("file_type") or "").lower() == "video"
+    file_name = str(item.get("file_name", "")) or (f"{message_id}_video.mp4" if is_video else f"{message_id}_image.jpg")
+    local_path = service.cache_dir / file_name
+
+    # 1. Local disk cache hit - fastest possible path with zero network latency
+    if local_path.exists():
+        item["is_cached"] = True
+        item["url"] = f"/media/{local_path.name}"
+        resp = await _ranged_video_response(local_path, request) if is_video else cached_file_response(local_path)
+        resp.headers["Cache-Control"] = "private, max-age=3600"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
+
+    file_size = int(item.get("file_size") or item.get("size") or 0)
+    range_header = request.headers.get("Range")
+    start_byte = 0
+    end_byte = file_size - 1 if file_size > 0 else 0
+    explicit_end = False
+
+    if range_header and file_size > 0:
+        try:
+            range_match = re.search(r"bytes=(\d+)-(\d*)", range_header)
+            if range_match:
+                start_byte = int(range_match.group(1))
+                if range_match.group(2):
+                    end_byte = int(range_match.group(2))
+                    explicit_end = True
+        except Exception:
+            pass
+
+    if file_size > 0:
+        start_byte = max(0, min(start_byte, file_size - 1))
+        if is_video and range_header and not explicit_end:
+            # 2 MiB fast-start window on byte 0 (instant first frame!), 4 MiB window on subsequent open-ended chunks
+            window_bytes = (2 * 1024 * 1024) if start_byte == 0 else (4 * 1024 * 1024)
+            end_byte = min(file_size - 1, start_byte + window_bytes - 1)
+        end_byte = max(start_byte, min(end_byte, file_size - 1))
+
+    bytes_to_serve = (end_byte - start_byte + 1) if file_size > 0 else 0
+    mime_hint = str(item.get("mime_type") or "").strip() or ("video/mp4" if is_video else "image/jpeg")
+
+    headers = {
+        "Cache-Control": "private, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f'inline; filename="{file_name}"',
+        "Accept-Ranges": "bytes",
+    }
+    if bytes_to_serve <= 0 and file_size > 0:
+        headers["Content-Range"] = f"bytes {start_byte}-{end_byte}/{file_size}"
+        headers["Content-Length"] = "0"
+        return Response(content=b"", status_code=206, media_type=mime_hint, headers=headers)
+
+    block_size = 1024 * 1024  # 1 MiB chunk
+    start_block = start_byte // block_size
+    end_block = end_byte // block_size if file_size > 0 else 0
+    last_file_block = (file_size - 1) // block_size if file_size > 0 else -1
+
+    # 2. Ultra-fast RAM Hot-Chunk hit (sub-millisecond first-frame & moov atom probes without touching Telegram)
+    if file_size > 0 and (end_block - start_block) <= 2:
+        cached_blocks: List[bytes] = []
+        for blk in range(start_block, end_block + 1):
+            bdata = service.get_hot_chunk(message_id, blk)
+            if bdata is None:
+                cached_blocks = []
+                break
+            cached_blocks.append(bdata)
+        if cached_blocks:
+            joined = b"".join(cached_blocks)
+            base_offset = start_block * block_size
+            sliced = joined[start_byte - base_offset : end_byte - base_offset + 1]
+            status_code = 206 if range_header else 200
+            if range_header:
+                headers["Content-Range"] = f"bytes {start_byte}-{end_byte}/{file_size}"
+            headers["Content-Length"] = str(len(sliced))
+            return Response(content=sliced, status_code=status_code, media_type=mime_hint, headers=headers)
+
     try:
         if not service._started:
             await asyncio.wait_for(service.start(), timeout=SERVICE_START_TIMEOUT_SECONDS)
@@ -3748,213 +4348,163 @@ async def api_file(message_id: int, request: Request) -> Response:
             detail=f"Gallery session start timed out after {SERVICE_START_TIMEOUT_SECONDS}s",
         ) from exc
 
-    item = next((x for x in service.media_index if int(x.get("message_id", 0)) == message_id), None)
-    if not item:
-        raise HTTPException(status_code=404, detail="Media item not found")
+    # Fast in-memory message resolution
+    message = await service.get_cached_message(message_id)
+    if not message:
+        raise HTTPException(status_code=404, detail="Message not found on Telegram")
 
-    # Check if file exists locally first
-    local_path = service.cache_dir / str(item.get("file_name", ""))
-    if local_path.exists():
-        item["is_cached"] = True
-        item["url"] = f"/media/{local_path.name}"
-        if str(item.get("media_kind") or item.get("file_type") or "").lower() == "video":
-            return await _ranged_video_response(local_path, request)
-        return cached_file_response(local_path)
+    media_tuple = service._extract_media(message)
+    if not media_tuple:
+        raise HTTPException(status_code=404, detail="Message has no downloadable media")
 
-    # CDN-only mode: stream from Telegram without saving to disk
-    if CDN_ONLY_MODE:
+    media_kind, media_obj, extracted_mime, ext = media_tuple
+    mime_type = extracted_mime or mime_hint
+    blocks_to_fetch = max(1, end_block - start_block + 1) if file_size > 0 else 0
+
+    # 3. Fast complete-drain path for <= 2 MiB Range windows (covers 100% of initial fast-start, hover, and moov probes):
+    #    Draining `stream_media` cleanly to StopAsyncIteration prevents Pyrofork media-session lock leaks and guarantees
+    #    exact Content-Length framing with zero socket hangs!
+    if file_size > 0 and 1 <= blocks_to_fetch <= 2:
+        service._active_streams += 1
+        service._last_user_media_at = time.monotonic()
+        raw_blocks: List[bytes] = []
+        blk_idx = start_block
         try:
-            message = await service.client.get_messages(CHAT_ID, message_id)
-            media_tuple = service._extract_media(message)
-            if not media_tuple:
-                raise HTTPException(status_code=404, detail="Message has no downloadable media")
+            async for chunk in service.client.stream_media(
+                message,
+                offset=start_block,
+                limit=blocks_to_fetch,
+            ):
+                service._last_user_media_at = time.monotonic()
+                bchunk = bytes(chunk)
+                raw_blocks.append(bchunk)
+                chunk_end = (blk_idx * block_size) + len(bchunk) - 1
+                if is_video and (blk_idx <= 1 or (last_file_block >= 0 and blk_idx >= last_file_block - 1)):
+                    if len(bchunk) == block_size or (blk_idx == last_file_block and chunk_end == file_size - 1):
+                        service.put_hot_chunk(message_id, blk_idx, bchunk)
+                blk_idx += 1
+        finally:
+            service._active_streams = max(0, service._active_streams - 1)
+            service._last_user_media_at = time.monotonic()
 
-            media_kind, media_obj, mime_type, ext = media_tuple
+        if not raw_blocks:
+            raise HTTPException(status_code=502, detail="Empty stream from Telegram")
 
-            file_size = item.get("file_size") or item.get("size") or 0
-            
-            # Support for Range requests (seeking)
-            range_header = request.headers.get("Range")
-            start_byte = 0
-            end_byte = file_size - 1 if file_size > 0 else 0
-            
-            if range_header and file_size > 0:
-                try:
-                    range_match = re.search(r"bytes=(\d+)-(\d*)", range_header)
-                    if range_match:
-                        start_byte = int(range_match.group(1))
-                        if range_match.group(2):
-                            end_byte = int(range_match.group(2))
-                except Exception:
-                    pass
+        joined = b"".join(raw_blocks)
+        base_offset = start_block * block_size
+        rel_start = max(0, start_byte - base_offset)
+        rel_end = min(len(joined), end_byte - base_offset + 1)
+        sliced = joined[rel_start:rel_end]
+        actual_end = start_byte + len(sliced) - 1 if sliced else start_byte
+        status_code = 206 if range_header else 200
+        if range_header:
+            headers["Content-Range"] = f"bytes {start_byte}-{actual_end}/{file_size}"
+        headers["Content-Length"] = str(len(sliced))
+        return Response(content=sliced, status_code=status_code, media_type=mime_type, headers=headers)
 
-            # Ensure bounds
-            if file_size > 0:
-                start_byte = max(0, min(start_byte, file_size - 1))
-                end_byte = max(start_byte, min(end_byte, file_size - 1))
+    async def media_stream():
+        sent = 0
+        byte_pos = start_block * block_size
+        blk_idx = start_block
+        service._active_streams += 1
+        service._last_user_media_at = time.monotonic()
+        gen = service.client.stream_media(
+            message,
+            offset=start_block,
+            limit=blocks_to_fetch if blocks_to_fetch > 0 else 0,
+        )
+        try:
+            async for chunk in gen:
+                service._last_user_media_at = time.monotonic()
+                chunk_len = len(chunk)
+                chunk_start = byte_pos
+                chunk_end = byte_pos + chunk_len - 1
+                byte_pos = chunk_end + 1
 
-            bytes_to_serve = (end_byte - start_byte + 1) if file_size > 0 else 0
+                # Cache head blocks (0, 1) and tail moov blocks in RAM for instant subsequent playback/seeks
+                if is_video and (blk_idx <= 1 or (last_file_block >= 0 and blk_idx >= last_file_block - 1)):
+                    if chunk_len == block_size or (blk_idx == last_file_block and chunk_end == file_size - 1):
+                        service.put_hot_chunk(message_id, blk_idx, bytes(chunk))
+                blk_idx += 1
 
-            # High-Speed Buffered Streamer
-            chunk_size_mb = 1024 * 1024
-            offset_blocks = start_byte // chunk_size_mb
-            bytes_to_skip = start_byte % chunk_size_mb
-            buffer_queue = asyncio.Queue(maxsize=8) # Buffer up to 8MB ahead
-            
-            async def fill_buffer():
-                try:
-                    async for chunk in service.client.stream_media(
-                        message, 
-                        offset=offset_blocks,
-                        limit=0
-                    ):
-                        await buffer_queue.put(chunk)
-                    await buffer_queue.put(None) # Sentinel for end of stream
-                except Exception as e:
-                    if "connection reset" not in str(e).lower():
-                        logger.warning(f"[CDN-BUFFER] Error filling buffer for {message_id}: {e}")
-                    await buffer_queue.put(None)
+                # Trim chunk to the requested byte range
+                take_from = max(chunk_start, start_byte)
+                take_to = min(chunk_end, end_byte)
+                if take_to < take_from:
+                    continue
 
-            # Start pre-fetching in the background
-            buffer_task = asyncio.create_task(fill_buffer())
+                valid_chunk = chunk[take_from - chunk_start : take_to - chunk_start + 1]
+                if bytes_to_serve > 0 and sent + len(valid_chunk) > bytes_to_serve:
+                    valid_chunk = valid_chunk[: bytes_to_serve - sent]
 
-            async def media_stream():
-                try:
-                    skipped = 0
-                    sent = 0
-                    while True:
-                        if bytes_to_serve > 0 and sent >= bytes_to_serve:
-                            break
-                            
-                        chunk = await buffer_queue.get()
-                        if chunk is None:
-                            break
-                            
-                        if skipped < bytes_to_skip:
-                            if skipped + len(chunk) > bytes_to_skip:
-                                valid_chunk = chunk[bytes_to_skip - skipped:]
-                                skipped = bytes_to_skip
-                                
-                                # Trim to end_byte
-                                if bytes_to_serve > 0 and sent + len(valid_chunk) > bytes_to_serve:
-                                    valid_chunk = valid_chunk[:bytes_to_serve - sent]
-                                    
-                                yield valid_chunk
-                                sent += len(valid_chunk)
-                            else:
-                                skipped += len(chunk)
-                                continue
-                        else:
-                            valid_chunk = chunk
-                            if bytes_to_serve > 0 and sent + len(valid_chunk) > bytes_to_serve:
-                                valid_chunk = valid_chunk[:bytes_to_serve - sent]
-                            yield valid_chunk
-                            sent += len(valid_chunk)
-                finally:
-                    buffer_task.cancel()
-
-            headers = {
-                "Cache-Control": "public, max-age=86400",
-                "Content-Disposition": f'inline; filename="{item.get("file_name", "media")}"',
-                "Accept-Ranges": "bytes",
-            }
-            
-            status_code = 200
-            if range_header and file_size > 0:
-                status_code = 206
-                headers["Content-Range"] = f"bytes {start_byte}-{end_byte}/{file_size}"
-                headers["Content-Length"] = str(bytes_to_serve)
-            elif file_size > 0:
-                headers["Content-Length"] = str(file_size)
-
-            return StreamingResponse(
-                media_stream(),
-                status_code=status_code,
-                media_type=mime_type or "application/octet-stream",
-                headers=headers,
-            )
-        except HTTPException:
-            raise
+                if valid_chunk:
+                    yield valid_chunk
+                    sent += len(valid_chunk)
+        except (asyncio.CancelledError, GeneratorExit):
+            pass
         except Exception as e:
-            logger.warning(f"[CDN-STREAM] Failed to setup stream for {message_id}: {e}")
-            raise HTTPException(status_code=502, detail=f"Failed to stream media: {e}")
+            if "connection reset" not in str(e).lower() and "broken pipe" not in str(e).lower():
+                logger.warning(f"[CDN-STREAM] Stream interrupted for {message_id}: {e}")
+        finally:
+            with suppress(Exception):
+                await gen.aclose()
+            service._active_streams = max(0, service._active_streams - 1)
+            service._last_user_media_at = time.monotonic()
 
-    # Normal mode: download and cache locally
-    _is_video = str(item.get("media_kind") or item.get("file_type") or "").lower() == "video"
-    async with service._lock:
-        if local_path.exists():
-            item["is_cached"] = True
-            item["url"] = f"/media/{local_path.name}"
-            if _is_video:
-                return await _ranged_video_response(local_path, request)
-            return cached_file_response(local_path)
+    status_code = 200
+    if range_header and file_size > 0:
+        status_code = 206
+        headers["Content-Range"] = f"bytes {start_byte}-{end_byte}/{file_size}"
+        headers["Content-Length"] = str(bytes_to_serve)
+    elif file_size > 0:
+        headers["Content-Length"] = str(file_size)
 
-        message = await service.client.get_messages(CHAT_ID, message_id)
-        media_tuple = service._extract_media(message)
-        if not media_tuple:
-            raise HTTPException(status_code=404, detail="Message has no downloadable media")
-
-        dl_lock = await service._get_dl_lock(local_path.name)
-        async with dl_lock:
-            # Check again inside the file-specific lock in case another request downloaded it
-            if local_path.exists():
-                item["is_cached"] = True
-                item["url"] = f"/media/{local_path.name}"
-                service._save_index()
-                if _is_video:
-                    return await _ranged_video_response(local_path, request)
-                return cached_file_response(local_path)
-
-            try:
-                downloaded_path = await asyncio.wait_for(
-                    service.client.download_media(message, file_name=str(local_path)),
-                    timeout=DOWNLOAD_TIMEOUT_SECONDS,
-                )
-            except TimeoutError as exc:
-                raise HTTPException(
-                    status_code=504,
-                    detail=f"Media download timed out after {DOWNLOAD_TIMEOUT_SECONDS}s",
-                ) from exc
-
-            if not downloaded_path:
-                raise HTTPException(status_code=404, detail="Failed to download media")
-
-            local_path = Path(downloaded_path)
-            item["file_name"] = local_path.name
-            item["is_cached"] = True
-            item["url"] = f"/media/{local_path.name}"
-            service._save_index()
-
-    if _is_video:
-        return await _ranged_video_response(local_path, request)
-    return cached_file_response(local_path)
+    return StreamingResponse(
+        media_stream(),
+        status_code=status_code,
+        media_type=mime_type,
+        headers=headers,
+    )
 
 
 @app.get("/api/cdn/{message_id}")
-async def api_cdn_file(message_id: int, request: Request) -> Response:
+async def api_cdn_file(
+    message_id: int,
+    request: Request,
+    st: Optional[str] = Query(default=None),
+    exp: Optional[int] = Query(default=None),
+) -> Response:
     """Stream media directly from Telegram (no local cache needed)."""
-    # CDN endpoint now acts as a streaming proxy — identical to /api/file/{id}
-    # in CDN mode.  This avoids broken CDN URL redirects.
-    return await api_file(message_id, request)
+    return await api_file(message_id, request, st=st, exp=exp)
 
 
 @app.get("/api/{message_id}_{media_kind}.{ext}")
-async def api_legacy_media_file(message_id: int, media_kind: str, ext: str) -> Response:
+async def api_legacy_media_file(message_id: int, media_kind: str, ext: str, request: Request) -> Response:
     """Backward-compatible media route for URLs like /api/665_image.jpg."""
     kind = str(media_kind or "").strip().lower()
     if kind not in {"image", "video"}:
         raise HTTPException(status_code=404, detail="Unsupported media path")
 
-    item = next((x for x in service.media_index if int(x.get("message_id", 0)) == message_id), None)
+    item = service.get_media_by_id(message_id)
     if not item:
         raise HTTPException(status_code=404, detail="Media item not found")
 
-    # Keep compatibility but route to canonical file endpoint logic.
-    return await api_file(message_id)
+    return await api_file(message_id, request)
+
+
+@app.head("/api/thumb/{message_id}")
+@app.head("/api/thumb/{message_id}/image")
+async def api_thumb_head(message_id: int) -> Response:
+    return Response(
+        content=b"",
+        status_code=200,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=2592000, immutable"},
+    )
 
 
 @app.get("/api/thumb/{message_id}")
-async def api_thumb(message_id: int) -> FileResponse:
+async def api_thumb(message_id: int) -> Response:
     try:
         if not service._started:
             await asyncio.wait_for(service.start(), timeout=SERVICE_START_TIMEOUT_SECONDS)
@@ -3964,53 +4514,54 @@ async def api_thumb(message_id: int) -> FileResponse:
             detail=f"Gallery session start timed out after {SERVICE_START_TIMEOUT_SECONDS}s",
         ) from exc
 
-    item = next((x for x in service.media_index if int(x.get("message_id", 0)) == message_id), None)
+    item = service.get_media_by_id(message_id)
     if not item:
         raise HTTPException(status_code=404, detail="Media item not found")
 
-    media_kind = str(item.get("media_kind", ""))
+    media_kind = str(item.get("media_kind", "") or item.get("file_type", "")).lower()
     if media_kind != "video":
-        local_path = service.cache_dir / str(item.get("file_name", ""))
-        if local_path.exists():
-            return cached_file_response(local_path)
-        raise HTTPException(status_code=404, detail="Thumbnail not required for this media kind")
+        return await api_image_thumb(message_id)
 
     thumb_path = service._resolve_video_thumb_path(message_id)
     if thumb_path.exists():
         item["thumb_url"] = f"/media/{thumb_path.name}"
         return cached_file_response(thumb_path)
 
-    async with service._lock:
-        thumb_path = service._resolve_video_thumb_path(message_id)
-        if thumb_path.exists():
-            item["thumb_url"] = f"/media/{thumb_path.name}"
-            return cached_file_response(thumb_path)
+    async with service._get_thumb_sem():
+        async with service._get_thumb_lock(message_id):
+            thumb_path = service._resolve_video_thumb_path(message_id)
+            if thumb_path.exists():
+                item["thumb_url"] = f"/media/{thumb_path.name}"
+                return cached_file_response(thumb_path)
 
-        message = await service.client.get_messages(CHAT_ID, message_id)
-        media_tuple = service._extract_media(message)
-        if not media_tuple:
-            raise HTTPException(status_code=404, detail="Message has no downloadable media")
+            message = await service.get_cached_message(message_id)
+            if not message:
+                raise HTTPException(status_code=404, detail="Message not found on Telegram")
 
-        media_kind, media_obj, _, _ = media_tuple
-        if media_kind != "video":
-            raise HTTPException(status_code=404, detail="Video thumbnail not available")
+            media_tuple = service._extract_media(message)
+            if not media_tuple:
+                raise HTTPException(status_code=404, detail="Message has no downloadable media")
 
-        downloaded_thumb = await service._get_video_thumb_with_ffmpeg_fallback(message, message_id)
-        if not downloaded_thumb or not downloaded_thumb.exists():
-            item["thumb_url"] = "/assets/video-placeholder.svg"
-            item["thumb_unavailable"] = True
-            service._save_index()
-            return cached_file_response(WEB_DIR / "video-placeholder.svg")
+            media_kind, media_obj, _, _ = media_tuple
+            if media_kind != "video":
+                return await api_image_thumb(message_id)
 
-        item["thumb_url"] = f"/media/{downloaded_thumb.name}"
-        item["thumb_unavailable"] = False
-        service._save_index()
-        return cached_file_response(downloaded_thumb)
+            downloaded_thumb = await service._get_video_thumb_with_ffmpeg_fallback(message, message_id)
+            if not downloaded_thumb or not downloaded_thumb.exists():
+                item["thumb_url"] = "/assets/video-placeholder.svg"
+                item["thumb_unavailable"] = True
+                service._schedule_save_index()
+                return cached_file_response(WEB_DIR / "video-placeholder.svg")
+
+            item["thumb_url"] = f"/media/{downloaded_thumb.name}"
+            item["thumb_unavailable"] = False
+            service._schedule_save_index()
+            return cached_file_response(downloaded_thumb)
 
 
 @app.get("/api/thumb/{message_id}/image")
-async def api_image_thumb(message_id: int) -> FileResponse:
-    item = next((x for x in service.media_index if int(x.get("message_id", 0)) == message_id), None)
+async def api_image_thumb(message_id: int) -> Response:
+    item = service.get_media_by_id(message_id)
     if not item:
         raise HTTPException(status_code=404, detail="Media item not found")
 
@@ -4018,41 +4569,74 @@ async def api_image_thumb(message_id: int) -> FileResponse:
     if img_thumb_path.exists():
         return cached_file_response(img_thumb_path)
 
-    if str(item.get("media_kind", "")) == "image":
-        local_path = service.cache_dir / str(item.get("file_name", ""))
-        if local_path.exists():
-            try:
-                import shutil
-                shutil.copy2(local_path, img_thumb_path)
-                await service._optimize_thumbnail(img_thumb_path)
-                if img_thumb_path.exists():
-                    item["thumb_url"] = f"/media/{img_thumb_path.name}"
-                    service._save_index()
-                    return cached_file_response(img_thumb_path)
-            except Exception as e:
-                logger.warning(f"[THUMB] Failed to optimize image thumbnail for message_id={message_id}: {e}")
-                return cached_file_response(local_path)
-
-        # CDN mode path: fetch image from Telegram and build thumb on demand.
-        async with service._lock:
+    local_path = service.cache_dir / str(item.get("file_name", ""))
+    if local_path.exists():
+        try:
+            import shutil
+            shutil.copy2(local_path, img_thumb_path)
+            await service._optimize_thumbnail(img_thumb_path)
             if img_thumb_path.exists():
                 item["thumb_url"] = f"/media/{img_thumb_path.name}"
                 service._save_index()
                 return cached_file_response(img_thumb_path)
+        except Exception as e:
+            logger.warning(f"[THUMB] Failed to optimize image thumbnail for message_id={message_id}: {e}")
+            return cached_file_response(local_path)
+
+    # CDN mode path: fetch image from Telegram and build thumb on demand.
+    async with service._get_thumb_sem():
+        async with service._get_thumb_lock(message_id):
+            if img_thumb_path.exists():
+                item["thumb_url"] = f"/media/{img_thumb_path.name}"
+                service._schedule_save_index()
+                return cached_file_response(img_thumb_path)
             try:
-                message = await service.client.get_messages(CHAT_ID, message_id)
-                media_tuple = service._extract_media(message)
-                if media_tuple:
-                    _, media_obj, _, _ = media_tuple
-                    generated = await service._ensure_image_thumb(message, media_obj, message_id)
-                    if generated and generated.exists():
-                        item["thumb_url"] = f"/media/{generated.name}"
-                        service._save_index()
-                        return cached_file_response(generated)
+                message = await service.get_cached_message(message_id)
+                if message:
+                    media_tuple = service._extract_media(message)
+                    if media_tuple:
+                        _, media_obj, _, _ = media_tuple
+                        generated = await service._ensure_image_thumb(message, media_obj, message_id)
+                        if generated and generated.exists():
+                            item["thumb_url"] = f"/media/{generated.name}"
+                            service._schedule_save_index()
+                            return cached_file_response(generated)
             except Exception as e:
                 logger.warning(f"[THUMB] Failed to generate image thumbnail for message_id={message_id}: {e}")
 
     raise HTTPException(status_code=404, detail="Image thumbnail not available")
+
+
+def _attach_engagement(items: List[Dict[str, Any]], visitor_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Attach real SQLite-backed views, likes, liked state, and comments_count to media items."""
+    if not items:
+        return items
+    mids = [int(x.get("message_id", 0)) for x in items if x.get("message_id") is not None]
+    engagement_map = history_db.get_bulk_media_engagement(mids, visitor_id=visitor_id)
+    enriched: List[Dict[str, Any]] = []
+    for x in items:
+        mid = int(x.get("message_id", 0))
+        eng = engagement_map.get(mid, {"views": 0, "likes": 0, "liked": False, "comments_count": 0})
+        # Upgrade /api/thumb/* to static /media/* in-place as soon as thumbnail exists on disk
+        t_url = str(x.get("thumb_url") or "")
+        if t_url.startswith("/api/thumb/"):
+            mk = str(x.get("media_kind") or x.get("file_type") or "").lower()
+            if mk == "image":
+                tp = service._image_thumb_path(mid)
+                if tp.exists():
+                    x["thumb_url"] = f"/media/{tp.name}"
+            else:
+                tp = service._resolve_video_thumb_path(mid)
+                if tp.exists():
+                    x["thumb_url"] = f"/media/{tp.name}"
+        copy = dict(x)
+        copy["views"] = eng["views"]
+        copy["likes"] = eng["likes"]
+        copy["liked"] = eng["liked"]
+        copy["comments_count"] = eng["comments_count"]
+        copy["stream_url"] = _sign_stream_url(mid)
+        enriched.append(copy)
+    return enriched
 
 
 @app.get("/api/media")
@@ -4062,7 +4646,10 @@ async def api_media(
     refresh: bool = Query(False),
     filter: str = Query("all"),
     sort: str = Query("newest"),
+    seed: Optional[str] = Query(default=None),
     search: str = Query(""),
+    visitor_id: Optional[str] = Query(default=None),
+    liked_by: Optional[str] = Query(default=None),
     init_data: Optional[str] = Header(default=None, alias="X-Telegram-Init-Data"),
     user_agent: Optional[str] = Header(default=None, alias="User-Agent"),
 ) -> Dict[str, Any]:
@@ -4074,65 +4661,98 @@ async def api_media(
 
     sync_error: Optional[str] = None
 
-    # Use cached media index; only re-sync when explicitly requested
-    if refresh:
-        try:
-            items = await service.sync_group_media(limit=limit_value, force_redownload=False, process_ai_realtime=True)
-        except HTTPException as exc:
-            items = service.media_index
-            sync_error = str(exc.detail)
-        except Exception as e:
-            items = service.media_index
-            sync_error = str(e)
-    else:
-        items = list(service.media_index)
-
-    # (Removed redundant normalization loop — now handled during index load)
-
-    # --- Search filter ---
+    # Optimization: fast path when default list view is requested (no search, no filter, default sort)
     search_q = search.strip().lower()
-    if search_q:
-        items = [
-            x for x in items
-            if search_q in str(x.get("ai_title", "")).lower()
-            or search_q in str(x.get("caption", "")).lower()
-            or search_q in str(x.get("file_name", "")).lower()
-        ]
+    has_filter = filter in ("video", "image")
+    has_search = bool(search_q)
+    has_custom_sort = sort in ("oldest", "largest", "ai", "views", "likes", "random")
+    has_liked_filter = bool(liked_by and liked_by.strip())
 
-    # --- Type filter ---
-    if filter == "video":
-        items = [x for x in items if x.get("file_type") == "video" or x.get("media_kind") == "video"]
-    elif filter == "image":
-        items = [x for x in items if x.get("file_type") == "image" or x.get("media_kind") == "image"]
+    # Check tiered cache (Redis / Memory LRU) for deterministic list queries
+    cache_key: Optional[str] = None
+    if not refresh and sort != "random":
+        cache_key = (
+            f"media:list:{len(service.media_index)}:{limit}:{offset}:"
+            f"{filter}:{sort}:{search_q}:{visitor_id or ''}:{liked_by or ''}"
+        )
+        cached_payload = await app_cache.get_json(cache_key)
+        if isinstance(cached_payload, dict):
+            cached_payload["webapp"] = context
+            return cached_payload
 
-    # Total count AFTER search/type filtering but BEFORE pagination
-    total_items = len(items)
+    if not has_filter and not has_search and not has_custom_sort and not has_liked_filter and not refresh:
+        total_items = len(service.media_index)
+        response_items = apply_limit(service.media_index[offset:] if offset > 0 else service.media_index, limit_value)
+        response_items = _attach_engagement(response_items, visitor_id=visitor_id)
+    else:
+        if refresh:
+            try:
+                items = await service.sync_group_media(limit=limit_value, force_redownload=False, process_ai_realtime=True)
+            except HTTPException as exc:
+                items = service.media_index
+                sync_error = str(exc.detail)
+            except Exception as e:
+                items = service.media_index
+                sync_error = str(e)
+        else:
+            items = list(service.media_index)
 
-    # --- Sort ---
-    if sort == "oldest":
-        items = sorted(items, key=lambda x: int(x.get("timestamp", 0) or x.get("message_id", 0)))
-    elif sort == "largest":
-        items = sorted(items, key=lambda x: int(x.get("file_size", 0) or 0), reverse=True)
-    elif sort == "ai":
-        # AI-titled items first, then by newest
-        items = sorted(items, key=lambda x: (0 if x.get("ai_title") else 1, -int(x.get("message_id", 0))))
-    # else "newest" — already ordered newest-first in the index
+        # --- Search filter ---
+        if search_q:
+            items = [
+                x for x in items
+                if search_q in str(x.get("ai_title", "")).lower()
+                or search_q in str(x.get("caption", "")).lower()
+                or search_q in str(x.get("file_name", "")).lower()
+            ]
 
-    # --- Pagination ---
-    if offset > 0:
-        items = items[offset:]
+        # --- Type filter ---
+        if filter == "video":
+            items = [x for x in items if x.get("file_type") == "video" or x.get("media_kind") == "video"]
+        elif filter == "image":
+            items = [x for x in items if x.get("file_type") == "image" or x.get("media_kind") == "image"]
 
-    response_items = apply_limit(items, limit_value)
+        # --- Engagement attachment when needed for liked_by or views/likes sorting ---
+        if has_liked_filter or sort in ("views", "likes"):
+            items = _attach_engagement(items, visitor_id=liked_by or visitor_id)
+            if has_liked_filter:
+                items = [x for x in items if x.get("liked")]
+
+        # Total count AFTER search/type filtering but BEFORE pagination
+        total_items = len(items)
+
+        # --- Sort ---
+        if sort == "oldest":
+            items = sorted(items, key=lambda x: int(x.get("timestamp", 0) or x.get("message_id", 0)))
+        elif sort == "largest":
+            items = sorted(items, key=lambda x: int(x.get("file_size", 0) or 0), reverse=True)
+        elif sort == "ai":
+            items = sorted(items, key=lambda x: (0 if x.get("ai_title") else 1, -int(x.get("message_id", 0))))
+        elif sort == "views":
+            items = sorted(items, key=lambda x: (int(x.get("views", 0) or 0), int(x.get("message_id", 0))), reverse=True)
+        elif sort == "likes":
+            items = sorted(items, key=lambda x: (int(x.get("likes", 0) or 0), int(x.get("views", 0) or 0)), reverse=True)
+        elif sort == "random":
+            random.Random(seed or str(time.time())).shuffle(items)
+
+        # --- Pagination ---
+        if offset > 0:
+            items = items[offset:]
+
+        response_items = apply_limit(items, limit_value)
+        if not (has_liked_filter or sort in ("views", "likes")):
+            response_items = _attach_engagement(response_items, visitor_id=visitor_id)
 
     effective_sync_error = sync_error or service.last_sync_error
-    if items and not refresh:
+    if not refresh:
         effective_sync_error = None
 
-    return {
+    payload = {
         "items": response_items,
         "total": total_items,
-        "stats": compute_gallery_stats(service.media_index),
-        "ai_titled_count": count_ai_titled_items(service.media_index),
+        "stats": service.get_gallery_stats(),
+        "engagement_totals": history_db.get_all_engagement_totals(),
+        "ai_titled_count": service.get_ai_titled_count(),
         "requested_limit": "all" if limit_value is None else limit_value,
         "latest_message_id": latest_message_id(service.media_index),
         "synced_at": service.last_sync_at,
@@ -4141,6 +4761,9 @@ async def api_media(
         "sync_error": effective_sync_error,
         "session_mode": service.session_mode,
     }
+    if cache_key:
+        await app_cache.set_json(cache_key, payload, ttl=15)
+    return payload
 
 
 @app.get("/api/media/page")
@@ -5186,31 +5809,46 @@ async def api_regenerate_thumbnails(
     }
 
 
+_health_cache: Dict[str, Any] = {}
+_health_cache_time: float = 0.0
+
 @app.get("/api/health")
 async def api_health() -> Dict[str, Any]:
-    stats = compute_gallery_stats(service.media_index)
-    
-    # Count CDN vs local URLs
-    cdn_count = 0
-    local_count = 0
-    for item in service.media_index:
-        url = item.get("url", "")
-        if url and url.startswith("https://cdn"):
-            cdn_count += 1
-        elif url and url.startswith("/media/"):
-            local_count += 1
-    
+    global _health_cache, _health_cache_time
+    now = time.time()
+    # Cache health response for 15 seconds so watchdog pings and client checks are instant (<1ms)
+    if _health_cache and (now - _health_cache_time) < 15.0:
+        return _health_cache
+
+    loop = asyncio.get_event_loop()
+
+    def _calc_stats():
+        stats = compute_gallery_stats(service.media_index)
+        cdn_count = 0
+        local_count = 0
+        for item in service.media_index:
+            url = item.get("url", "")
+            if url and url.startswith("https://cdn"):
+                cdn_count += 1
+            elif url and url.startswith("/media/"):
+                local_count += 1
+        return stats, cdn_count, local_count
+
+    try:
+        stats, cdn_count, local_count = await loop.run_in_executor(None, _calc_stats)
+    except Exception:
+        stats = {"total": len(service.media_index), "videos": 0, "images": 0, "bytes": 0}
+        cdn_count, local_count = 0, 0
+
     thumb_stats = {"videos": 0, "images": 0, "total": 0}
-    for item in service.media_index:
-        msg_id = int(item.get("message_id", 0))
-        media_kind = str(item.get("media_kind", ""))
-        if media_kind == "video":
-            if service._resolve_video_thumb_path(msg_id).exists():
-                thumb_stats["videos"] += 1
-        elif media_kind == "image":
-            if service._image_thumb_path(msg_id).exists():
-                thumb_stats["images"] += 1
-    thumb_stats["total"] = thumb_stats["videos"] + thumb_stats["images"]
+    try:
+        if os.path.exists(service.cache_dir):
+            cache_files = os.listdir(service.cache_dir)
+            v_thumbs = sum(1 for f in cache_files if f.endswith("_video_thumb.jpg"))
+            i_thumbs = sum(1 for f in cache_files if f.endswith("_image_thumb.jpg"))
+            thumb_stats = {"videos": v_thumbs, "images": i_thumbs, "total": v_thumbs + i_thumbs}
+    except Exception:
+        pass
 
     ai_backend_up = False
     ai_backend_error: Optional[str] = None
@@ -5219,14 +5857,15 @@ async def api_health() -> Dict[str, Any]:
     if AI_TITLE_ENABLED and AI_TITLE_PROVIDER == "ollama" and AI_TITLE_OLLAMA_URL:
         ai_backend_url = service._ollama_tags_url()
         try:
-            request = urllib.request.Request(
-                ai_backend_url,
-                headers={"Content-Type": "application/json"},
-                method="GET",
-            )
-            with urllib.request.urlopen(request, timeout=3) as response:
-                body = response.read().decode("utf-8", errors="ignore")
-            parsed = json.loads(body)
+            def _check_ollama():
+                req = urllib.request.Request(
+                    ai_backend_url,
+                    headers={"Content-Type": "application/json", "User-Agent": "AfterDark/1.0"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=1.0) as resp:
+                    return json.loads(resp.read().decode("utf-8", errors="ignore"))
+            parsed = await loop.run_in_executor(None, _check_ollama)
             models = parsed.get("models") or []
             for entry in models:
                 name = str((entry or {}).get("name", "")).strip()
@@ -5236,8 +5875,8 @@ async def api_health() -> Dict[str, Any]:
         except Exception as exc:
             ai_backend_up = False
             ai_backend_error = str(exc)
-    
-    return {
+
+    data = {
         "ok": True,
         "started": service._started,
         "cached_items": len(service.media_index),
@@ -5279,7 +5918,50 @@ async def api_health() -> Dict[str, Any]:
         "ai_backend_error": ai_backend_error,
         "ai_queue_length": len(service._ai_queue),
         "ai_titled_count": count_ai_titled_items(service.media_index),
+        "cache": app_cache.stats(),
+        "api_version": "v1",
     }
+    _health_cache = data
+    _health_cache_time = now
+    return data
+
+
+@app.get("/api/events")
+async def api_events(request: Request) -> StreamingResponse:
+    """Real-time Server-Sent Events stream pushing instant Telegram group media updates to the UI."""
+    queue: asyncio.Queue = asyncio.Queue(maxsize=32)
+    service._sse_subscribers.add(queue)
+
+    async def event_generator():
+        try:
+            init_payload = {
+                "type": "connected",
+                "total": len(service.media_index),
+                "latest_message_id": latest_message_id(service.media_index),
+            }
+            yield f"data: {json.dumps(init_payload)}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=20.0)
+                    yield f"data: {json.dumps(event)}\n\n"
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+        except (asyncio.CancelledError, GeneratorExit):
+            pass
+        finally:
+            service._sse_subscribers.discard(queue)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post("/api/internal/notify")
@@ -5310,6 +5992,7 @@ async def api_reset_cache(
     context = resolve_webapp_context(init_data=init_data, user_agent=user_agent)
     
     results = {"ok": True, "actions": []}
+    await app_cache.clear()
     
     if clear_thumbnails:
         count = 0
@@ -5359,35 +6042,164 @@ async def api_reset_cache(
 
 
 @app.get("/view/{message_id}", include_in_schema=False)
-async def serve_view_page(request: Request, message_id: int):
-    await _auto_track(request, f"/view/{message_id}")
+@app.get("/view/{message_id}/{slug:path}", include_in_schema=False)
+@app.get("/watch/{message_id}", include_in_schema=False)
+@app.get("/watch/{message_id}/{slug:path}", include_in_schema=False)
+@app.get("/video/{message_id}", include_in_schema=False)
+@app.get("/video/{message_id}/{slug:path}", include_in_schema=False)
+async def serve_view_page(request: Request, message_id: int, slug: str = ""):
+    asyncio.create_task(_auto_track(request, f"/watch/{message_id}"))
     index_path = WEB_DIR / "public" / "index.html"
     if not index_path.exists():
         return Response("index.html not found", status_code=404)
     return FileResponse(index_path, headers={"Cache-Control": "no-cache"})
 
 
+@app.get("/trending", include_in_schema=False)
+@app.get("/reels", include_in_schema=False)
+@app.get("/liked", include_in_schema=False)
+@app.get("/analytics", include_in_schema=False)
+async def serve_spa_routes(request: Request):
+    asyncio.create_task(_auto_track(request, str(request.url.path)))
+    index_path = WEB_DIR / "public" / "index.html"
+    if not index_path.exists():
+        return Response("index.html not found", status_code=404)
+    return FileResponse(index_path, headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/media/random")
+async def get_random_media(
+    count: int = Query(18, ge=1, le=100),
+    exclude: Optional[int] = Query(None),
+    filter: str = Query("all"),
+    visitor_id: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    """Return randomized media items for endless discovery."""
+    import random
+    items = service.media_index
+    if filter == "video":
+        items = [x for x in items if x.get("file_type") == "video" or x.get("media_kind") == "video"]
+    elif filter == "image":
+        items = [x for x in items if x.get("file_type") == "image" or x.get("media_kind") == "image"]
+    
+    if exclude:
+        items = [x for x in items if int(x.get("message_id", 0)) != exclude]
+
+    if not items:
+        return {"ok": True, "items": []}
+
+    sample_size = min(count, len(items))
+    picked = random.sample(items, sample_size)
+    picked = _attach_engagement(picked, visitor_id=visitor_id)
+    return {
+        "ok": True,
+        "items": picked,
+        "total": len(items),
+    }
+
+
 @app.get("/api/media/{message_id}")
 async def get_single_media(
     message_id: int,
+    visitor_id: Optional[str] = Query(default=None),
     init_data: Optional[str] = Header(default=None, alias="X-Telegram-Init-Data"),
     user_agent: Optional[str] = Header(default=None, alias="User-Agent"),
 ) -> Dict[str, Any]:
     context = resolve_webapp_context(init_data=init_data, user_agent=user_agent)
-    
-    item = next((x for x in service.media_index if int(x.get("message_id", 0)) == message_id), None)
+    item_cache_key = f"media:item:{message_id}:{visitor_id or ''}"
+    cached_item = await app_cache.get_json(item_cache_key)
+    if isinstance(cached_item, dict):
+        return {"ok": True, "item": cached_item, "webapp": context}
+
+    item = service.get_media_by_id(message_id)
     if not item:
         raise HTTPException(status_code=404, detail="Media item not found")
 
     async with service._lock:
         if service._ensure_item_ai_fields(item):
             service._save_index()
-        
+
+    enriched = _attach_engagement([item], visitor_id=visitor_id)[0]
+    await app_cache.set_json(item_cache_key, enriched, ttl=20)
     return {
         "ok": True,
-        "item": item,
+        "item": enriched,
         "webapp": context,
     }
+
+
+@app.post("/api/media/{message_id}/view")
+async def record_media_view(message_id: int) -> Dict[str, Any]:
+    """Increment and return the real persisted view count for a media item."""
+    if not service.get_media_by_id(message_id):
+        raise HTTPException(status_code=404, detail="Media item not found")
+    views = history_db.increment_media_view(message_id)
+    await app_cache.invalidate_prefix(f"media:item:{message_id}:")
+    await app_cache.invalidate_prefix("media:list:")
+    return {"ok": True, "message_id": message_id, "views": views}
+
+
+@app.post("/api/media/{message_id}/like")
+async def toggle_media_like(message_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Toggle real persisted like for a visitor on a media item."""
+    if not service.get_media_by_id(message_id):
+        raise HTTPException(status_code=404, detail="Media item not found")
+    visitor_id = str(payload.get("visitor_id") or "").strip()
+    if not visitor_id:
+        raise HTTPException(status_code=400, detail="visitor_id is required")
+    res = history_db.toggle_media_like(message_id, visitor_id)
+    await app_cache.invalidate_prefix(f"media:item:{message_id}:")
+    await app_cache.invalidate_prefix("media:list:")
+    return {"ok": True, **res}
+
+
+@app.get("/api/media/{message_id}/comments")
+async def list_media_comments(message_id: int) -> Dict[str, Any]:
+    """Return real persisted comments for a media item."""
+    if not service.get_media_by_id(message_id):
+        raise HTTPException(status_code=404, detail="Media item not found")
+    comments_key = f"media:comments:{message_id}"
+    cached = await app_cache.get_json(comments_key)
+    if isinstance(cached, list):
+        return {"ok": True, "message_id": message_id, "comments": cached}
+    comments = history_db.get_media_comments(message_id)
+    await app_cache.set_json(comments_key, comments, ttl=30)
+    return {"ok": True, "message_id": message_id, "comments": comments}
+
+
+@app.post("/api/media/{message_id}/comments")
+async def create_media_comment(message_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Persist a new real comment for a media item."""
+    if not service.get_media_by_id(message_id):
+        raise HTTPException(status_code=404, detail="Media item not found")
+    visitor_id = str(payload.get("visitor_id") or "").strip()
+    author_name = str(payload.get("author_name") or "Anonymous").strip()
+    content = str(payload.get("content") or "").strip()
+    if not visitor_id or not content:
+        raise HTTPException(status_code=400, detail="visitor_id and content are required")
+    comment = history_db.add_media_comment(message_id, visitor_id, author_name, content)
+    if not comment:
+        raise HTTPException(status_code=400, detail="Comment cannot be empty")
+    await app_cache.invalidate_prefix(f"media:comments:{message_id}")
+    await app_cache.invalidate_prefix(f"media:item:{message_id}:")
+    eng = history_db.get_media_engagement(message_id, visitor_id=visitor_id)
+    return {"ok": True, "comment": comment, "comments_count": eng["comments_count"]}
+
+
+@app.delete("/api/media/{message_id}/comments/{comment_id}")
+async def remove_media_comment(
+    message_id: int,
+    comment_id: int,
+    visitor_id: str = Query(...),
+) -> Dict[str, Any]:
+    """Delete a comment if owned by visitor_id."""
+    deleted = history_db.delete_media_comment(comment_id, visitor_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Comment not found or not owned by visitor")
+    await app_cache.invalidate_prefix(f"media:comments:{message_id}")
+    await app_cache.invalidate_prefix(f"media:item:{message_id}:")
+    eng = history_db.get_media_engagement(message_id, visitor_id=visitor_id)
+    return {"ok": True, "deleted": True, "comments_count": eng["comments_count"]}
 
 
 # ============================================

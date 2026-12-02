@@ -1,89 +1,64 @@
 import { useEffect } from 'react'
-import { motion, AnimatePresence } from 'framer-motion'
-import { X, CheckCircle2, AlertCircle, Info, AlertTriangle } from 'lucide-react'
+import { CheckCircle2, AlertCircle, AlertTriangle, Info, X } from 'lucide-react'
+import { AnimatePresence, motion } from 'framer-motion'
 import useStore from '@/store/useStore'
 
-const TYPE_CONFIG = {
-  success: {
-    icon: CheckCircle2,
-    bg: 'bg-success/10 border-success/30',
-    icon_color: 'text-success',
-    bar: 'bg-success',
-    duration: 4000,
-  },
-  error: {
-    icon: AlertCircle,
-    bg: 'bg-error/10 border-error/30',
-    icon_color: 'text-error',
-    bar: 'bg-error',
-    duration: 8000,
-  },
-  warning: {
-    icon: AlertTriangle,
-    bg: 'bg-warning/10 border-warning/30',
-    icon_color: 'text-warning',
-    bar: 'bg-warning',
-    duration: 5000,
-  },
-  info: {
-    icon: Info,
-    bg: 'bg-accent/10 border-accent/30',
-    icon_color: 'text-accent',
-    bar: 'bg-accent',
-    duration: 4000,
-  },
+const ICONS = {
+  success: CheckCircle2,
+  error: AlertCircle,
+  warning: AlertTriangle,
+  info: Info,
 }
 
-function ToastItem({ toast }) {
-  const { removeToast } = useStore()
-  const config = TYPE_CONFIG[toast.type] || TYPE_CONFIG.info
-  const Icon = config.icon
+const ACCENTS = {
+  success: 'text-emerald-500',
+  error: 'text-rose-500',
+  warning: 'text-amber-500',
+  info: 'text-[#1d1d1f] dark:text-white',
+}
+
+function ToastItem({ toast, onRemove }) {
+  const Icon = ICONS[toast.type] || Info
 
   useEffect(() => {
-    const timer = setTimeout(() => removeToast(toast.id), config.duration)
+    const timer = setTimeout(() => onRemove(toast.id), 4000)
     return () => clearTimeout(timer)
-  }, [toast.id, config.duration, removeToast])
+  }, [toast.id, onRemove])
 
   return (
     <motion.div
-      layout
-      initial={{ opacity: 0, x: 80, scale: 0.9 }}
-      animate={{ opacity: 1, x: 0, scale: 1 }}
-      exit={{ opacity: 0, x: 80, scale: 0.9 }}
-      transition={{ type: 'spring', stiffness: 400, damping: 30 }}
-      className={`relative flex items-start gap-3 w-[340px] max-w-[calc(100vw-32px)]
-                 rounded-xl border px-4 py-3 overflow-hidden
-                 glass ${config.bg} shadow-card`}
+      initial={{ opacity: 0, y: 16, scale: 0.96 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={{ opacity: 0, y: 12, scale: 0.96 }}
+      transition={{ duration: 0.2 }}
+      className="flex items-center gap-2.5 px-4 py-2.5 rounded-2xl
+                 bg-white/90 dark:bg-[#1c1c1e]/90 backdrop-blur-2xl
+                 border border-black/[0.08] dark:border-white/[0.1]
+                 shadow-xl shadow-black/15 dark:shadow-black/50
+                 text-xs font-medium text-[#1d1d1f] dark:text-white"
     >
-      <Icon size={16} className={`${config.icon_color} shrink-0 mt-0.5`} />
-      <p className="flex-1 text-text-primary text-sm leading-snug">{toast.message}</p>
+      <Icon size={15} className={ACCENTS[toast.type] || ACCENTS.info} />
+      <span>{toast.message}</span>
       <button
-        onClick={() => removeToast(toast.id)}
-        className="shrink-0 text-text-muted hover:text-text-secondary transition-colors -mr-1 -mt-0.5 p-1"
+        type="button"
+        onClick={() => onRemove(toast.id)}
+        className="ml-1 p-0.5 rounded-full text-[#86868b] hover:text-[#1d1d1f] dark:hover:text-white transition-colors cursor-pointer"
       >
         <X size={13} />
       </button>
-
-      {/* Progress bar */}
-      <motion.div
-        className={`absolute bottom-0 left-0 h-[2px] ${config.bar} opacity-60`}
-        initial={{ width: '100%' }}
-        animate={{ width: '0%' }}
-        transition={{ duration: config.duration / 1000, ease: 'linear' }}
-      />
     </motion.div>
   )
 }
 
 export default function Toast() {
-  const { toasts } = useStore()
+  const { toasts, removeToast } = useStore()
 
   return (
-    <div className="fixed bottom-4 right-4 z-[200] flex flex-col gap-2 items-end pointer-events-none">
-      <AnimatePresence mode="popLayout">
+    <div className="fixed bottom-5 right-5 z-[110] flex flex-col gap-2 items-end pointer-events-none">
+      <AnimatePresence>
         {toasts.map((toast) => (
           <div key={toast.id} className="pointer-events-auto">
-            <ToastItem toast={toast} />
+            <ToastItem toast={toast} onRemove={removeToast} />
           </div>
         ))}
       </AnimatePresence>

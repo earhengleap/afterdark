@@ -175,7 +175,7 @@ class XMediaService:
     async def fetch_media_data(
         username: str,
         limit: Optional[int] = None,
-        cookies_file: str = "config/twitter_cookies.txt",
+        cookies_file: str = "config/cookies/twitter_cookies.txt",
         order: str = "newest",
     ) -> Dict[str, Any]:
         username = (username or "").strip().lstrip("@")
@@ -256,7 +256,7 @@ class XMediaService:
     async def fetch_media_post_urls(
         username: str,
         limit: Optional[int] = None,
-        cookies_file: str = "config/twitter_cookies.txt",
+        cookies_file: str = "config/cookies/twitter_cookies.txt",
         order: str = "newest",
     ) -> List[str]:
         data = await XMediaService.fetch_media_data(

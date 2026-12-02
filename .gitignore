@@ -17,19 +17,22 @@ audio/
 *.gif
 *.webp
 
-# Telegram session files are NOT ignored per user request to sync across devices
+# Telegram sessions, media cache, & runtime databases (all credentials/state)
+*.session
+*.session-*
 dashboard/media_cache/
-!dashboard/media_cache/*.session*
 telegram_sessions/
-!telegram_sessions/*.session*
 data/*.db
+data/*.db-*
+data/*.json
+data/ca_bundle.pem
 data/runtime/
 data/twa_public_url.txt
 data/*.lock
 data/*.pid
 users/*.json
-config/twitter_cookies.txt
-twitter_cookies.txt
+config/cookies/
+*cookies*.txt
 
 # Python cache and build files
 __pycache__/
@@ -47,6 +50,8 @@ build/
 
 # Log files and data
 *.log
+*.log.*
+logs/
 
 # Temporary files
 *.tmp
@@ -65,13 +70,21 @@ desktop.ini
 .worktrees/
 worktrees/
 
-# Replit
-# .replit
-replit.nix
+# Binaries
+*.exe
 
 # Node modules
 node_modules/
 
-# Secrets and Environment Variables
+# Secrets, Certificates, and Environment Variables
 .env
 .env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*credentials*.json
+*secret*.json
+*token*.json

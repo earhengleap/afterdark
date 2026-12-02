@@ -1,352 +1,586 @@
-import { useEffect, useState } from 'react'
-import { useParams, Link } from 'react-router-dom'
+import { useEffect, useState, useRef } from 'react'
+import { useParams, Link, useNavigate } from 'react-router-dom'
 import {
-  ArrowLeft, Download, Copy, ExternalLink,
-  Film, Image, HardDrive, Clock, Calendar,
-  Monitor, CheckCircle2
+  ArrowLeft, Eye, Heart, ChevronRight,
+  MessageCircle, Share2, Play, Send, Trash2, Maximize2,
+  HardDrive, Clock, Calendar, Monitor, Film, Image as ImageIcon,
+  SkipForward
 } from 'lucide-react'
+import { motion, AnimatePresence } from 'framer-motion'
+import Navbar from '@/components/layout/Navbar'
+import Footer from '@/components/layout/Footer'
+import Tooltip from '@/components/ui/Tooltip'
 import { api } from '@/api/client'
 import useStore from '@/store/useStore'
-import { formatBytes, formatDuration, formatDate } from '@/utils/format'
+import { formatBytes, formatDuration, formatDate, getMediaWatchPath, setDocumentMeta } from '@/utils/format'
+import { getVisitorIdentity, setVisitorDisplayName } from '@/utils/visitor'
+import CustomVideoPlayer from '@/components/viewer/CustomVideoPlayer'
 
 function RelatedCard({ item }) {
+  const [thumbLoaded, setThumbLoaded] = useState(false)
   const isVid = item.file_type === 'video' || item.media_kind === 'video'
+  const duration = formatDuration(item.duration)
+  const views = Number(item.views || 0)
+  const likes = Number(item.likes || 0)
+
   return (
-    <Link to={`/view/${item.message_id}`} className="group block">
-      <div className="relative aspect-video rounded-lg overflow-hidden bg-[#1c1c1c]
-                      outline outline-2 outline-transparent group-hover:outline-accent/60
-                      transition-[outline-color] duration-150">
+    <Link
+      to={getMediaWatchPath(item)}
+      className="group flex gap-3 p-2 rounded-2xl bg-white dark:bg-[#161618] border border-black/[0.06] dark:border-white/[0.08] hover:border-black/[0.14] dark:hover:border-white/[0.16] shadow-sm hover:shadow-md transition-all duration-200"
+    >
+      <div className="relative w-36 shrink-0 aspect-video rounded-[12px] overflow-hidden bg-[#e4e4e7] dark:bg-[#1c1c1e]">
+        {!thumbLoaded && (
+          <div className="absolute inset-0 shimmer-bg" />
+        )}
         <img
-          src={api.thumbUrl(item.message_id)}
+          src={item.thumb_url || api.thumbUrl(item)}
           alt={item.ai_title || item.file_name}
-          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300 will-change-transform"
+          draggable={false}
+          onLoad={() => setThumbLoaded(true)}
+          className={`w-full h-full object-cover group-hover:scale-105 transition-all duration-300 ${thumbLoaded ? 'opacity-100' : 'opacity-0'}`}
           loading="lazy"
-          onError={(e) => { e.target.style.display = 'none' }}
+          onError={(e) => {
+            e.target.onerror = null
+            e.target.src = '/assets/video-placeholder.svg'
+            setThumbLoaded(true)
+          }}
         />
+        {duration && (
+          <span className="absolute bottom-1.5 right-1.5 text-[10px] font-medium bg-black/50 backdrop-blur-xl text-white border border-white/25 px-1.5 py-0.5 rounded-full tabular-nums">
+            {duration}
+          </span>
+        )}
         {isVid && (
-          <div className="absolute inset-0 flex items-center justify-center
-                          opacity-0 group-hover:opacity-100 transition-opacity duration-150">
-            <div className="w-7 h-7 rounded-full bg-accent/90 flex items-center justify-center">
-              <Film size={11} className="text-black ml-px" />
+          <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-black/15">
+            <div className="w-7 h-7 rounded-full bg-white/80 dark:bg-white/25 backdrop-blur-xl border border-white/70 text-slate-950 dark:text-white flex items-center justify-center shadow">
+              <Play size={12} className="fill-current ml-0.5" />
             </div>
           </div>
         )}
       </div>
-      <p className="mt-1.5 text-[12px] text-[#aaa] line-clamp-2
-                    group-hover:text-accent transition-colors duration-150 leading-snug">
-        {item.ai_title || item.file_name || 'Untitled'}
-      </p>
+
+      <div className="flex-1 min-w-0 flex flex-col justify-between py-0.5 pr-1">
+        <p className="text-xs font-medium text-slate-900 dark:text-slate-100 line-clamp-2 leading-snug">
+          {item.ai_title || item.caption || item.file_name || 'Untitled'}
+        </p>
+        <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
+          <div className="flex items-center gap-2.5">
+            <span className="flex items-center gap-1"><Eye size={11} />{views.toLocaleString()}</span>
+            <span className="flex items-center gap-1"><Heart size={11} />{likes.toLocaleString()}</span>
+          </div>
+        </div>
+      </div>
     </Link>
+  )
+}
+
+function WatchSkeleton() {
+  return (
+    <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
+      <div className="xl:col-span-8 space-y-5">
+        <div className="aspect-video rounded-2xl shimmer-bg border border-black/[0.06] dark:border-white/[0.08]" />
+        <div className="p-6 rounded-2xl bg-white dark:bg-[#161618] border border-black/[0.06] dark:border-white/[0.08] space-y-4">
+          <div className="h-5 w-3/4 rounded-full shimmer-bg" />
+          <div className="h-4 w-1/2 rounded-full shimmer-bg" />
+        </div>
+      </div>
+      <div className="xl:col-span-4 space-y-3">
+        {Array.from({ length: 6 }).map((_, idx) => (
+          <div key={idx} className="flex gap-3 p-2 rounded-2xl bg-white dark:bg-[#161618] border border-black/[0.06] dark:border-white/[0.08]">
+            <div className="w-36 shrink-0 aspect-video rounded-[12px] shimmer-bg" />
+            <div className="flex-1 py-1 space-y-2">
+              <div className="h-3 w-11/12 rounded-full shimmer-bg" />
+              <div className="h-2.5 w-2/3 rounded-full shimmer-bg" />
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
   )
 }
 
 export default function ViewPage() {
   const { id } = useParams()
+  const navigate = useNavigate()
   const { addToast } = useStore()
-  const [media, setMedia]   = useState(null)
+
+  const identity = getVisitorIdentity()
+  const [media, setMedia] = useState(null)
   const [related, setRelated] = useState([])
   const [loading, setLoading] = useState(true)
-  const [copied, setCopied]   = useState(false)
   const [imgZoomed, setImgZoomed] = useState(false)
-  const [videoBuffering, setVideoBuffering] = useState(true)
+  const [fullImgLoaded, setFullImgLoaded] = useState(false)
+  const [theaterMode, setTheaterMode] = useState(false)
+  const [autoplayNext, setAutoplayNext] = useState(true)
+
+  const [views, setViews] = useState(0)
+  const [likes, setLikes] = useState(0)
+  const [liked, setLiked] = useState(false)
+  const [liking, setLiking] = useState(false)
+
+  const [comments, setComments] = useState([])
+  const [authorName, setAuthorName] = useState(identity.authorName)
+  const [commentText, setCommentText] = useState('')
+  const [submittingComment, setSubmittingComment] = useState(false)
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null)
+
+  const videoRef = useRef(null)
+  const viewedIdRef = useRef(null)
 
   useEffect(() => {
     if (!id) return
     setLoading(true)
+    setFullImgLoaded(false)
     setMedia(null)
-    setVideoBuffering(true)
+    window.scrollTo({ top: 0, behavior: 'smooth' })
 
     api.getMediaById(id)
       .then((data) => {
         setMedia(data)
-        document.title = `${data.ai_title || data.file_name || 'AfterDark Media'} — AfterDark`
-        api.track({ page: `/view/${id}`, referrer: document.referrer })
+        setViews(Number(data.views || 0))
+        setLikes(Number(data.likes || 0))
+        setLiked(Boolean(data.liked))
+        const mediaTitle = data.ai_title || data.caption || data.file_name || 'Now Playing'
+        setDocumentMeta({
+          title: `${mediaTitle} — AfterDark`,
+          description: data.ai_description || data.caption || 'Watch in high definition on AfterDark.',
+        })
+        const canonicalPath = getMediaWatchPath(data)
+        if (window.location.pathname !== canonicalPath) {
+          window.history.replaceState(null, '', canonicalPath)
+        }
+        api.track({ page: canonicalPath, referrer: document.referrer })
+
+        if (viewedIdRef.current !== String(id)) {
+          viewedIdRef.current = String(id)
+          api.recordView(id)
+            .then((res) => {
+              if (res?.views !== undefined) setViews(Number(res.views))
+            })
+            .catch(() => {})
+        }
       })
       .catch(() => addToast('Failed to load media item', 'error'))
       .finally(() => setLoading(false))
 
-    api.getMedia({ limit: 20, offset: 0, sort: 'newest' })
-      .then((data) => {
-        const list = Array.isArray(data) ? data : (data.items || [])
-        setRelated(list.filter((x) => String(x.message_id) !== String(id)))
-      })
-      .catch(() => {})
-  }, [id]) // eslint-disable-line react-hooks/exhaustive-deps
+    api.getComments(id)
+      .then((list) => setComments(list))
+      .catch(() => setComments([]))
 
-  const handleCopy = () => {
-    const url = `${window.location.origin}/view/${id}`
-    navigator.clipboard.writeText(url).then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 2000)
-      addToast('URL copied to clipboard', 'success')
-    })
+    api.getRandomMedia({ count: 14, exclude: id, filter: 'all' })
+      .then((items) => setRelated(items))
+      .catch(() => {})
+  }, [id, addToast])
+
+  const handleToggleLike = async () => {
+    if (liking || !id) return
+    setLiking(true)
+    try {
+      const res = await api.toggleLike(id)
+      setLikes(Number(res.likes || 0))
+      setLiked(Boolean(res.liked))
+    } catch {
+      addToast('Failed to update like', 'error')
+    } finally {
+      setLiking(false)
+    }
   }
 
-  const isVideo = media?.file_type === 'video' || media?.media_kind === 'video'
-  const title   = media?.ai_title || media?.file_name || 'Untitled'
+  const handleAddComment = async (e) => {
+    e.preventDefault()
+    const clean = commentText.trim()
+    if (!clean || submittingComment) return
+    setSubmittingComment(true)
+    const savedName = setVisitorDisplayName(authorName)
+    try {
+      const res = await api.addComment(id, clean, savedName)
+      if (res?.comment) {
+        setComments((prev) => [res.comment, ...prev])
+        setCommentText('')
+        addToast('Comment posted', 'success')
+      }
+    } catch {
+      addToast('Failed to post comment', 'error')
+    } finally {
+      setSubmittingComment(false)
+    }
+  }
+
+  const handleDeleteComment = async (commentId) => {
+    try {
+      await api.deleteComment(id, commentId)
+      setComments((prev) => prev.filter((c) => c.id !== commentId))
+      addToast('Comment deleted', 'info')
+    } catch {
+      addToast('Could not delete comment', 'error')
+    } finally {
+      setConfirmDeleteId(null)
+    }
+  }
+
+  const handleCopyLink = () => {
+    navigator.clipboard?.writeText(window.location.href)
+    addToast('Link copied', 'success')
+  }
+
+  const playNextItem = () => {
+    if (related.length > 0) {
+      navigate(getMediaWatchPath(related[0]))
+    }
+  }
+
+  const isVideo = media && (media.file_type === 'video' || media.media_kind === 'video')
+  const title = media?.ai_title || media?.caption || media?.file_name || `Media #${id}`
+  const fileSize = media?.file_size || media?.size || 0
+  const quality = !media?.width ? null
+    : media.width >= 3840 ? '4K'
+    : media.width >= 1920 ? '1080p'
+    : (media.width >= 1280 || media.height >= 720) ? '720p'
+    : 'SD'
 
   return (
-    <div className="min-h-screen bg-[#111]">
+    <div className="min-h-screen text-slate-900 dark:text-slate-100 flex flex-col relative overflow-x-hidden">
+      {/* iOS 27 Refractive Liquid Glass Canvas */}
+      <div className="fixed inset-0 -z-10 bg-[#f5f5f7] dark:bg-black transition-colors duration-300" />
 
-      {/* ── Top bar ── */}
-      <div className="sticky top-0 z-40 bg-[#1b1b1b] border-b border-[#2a2a2a]">
-        <div className="max-w-[1400px] mx-auto px-4 md:px-6 h-[54px] flex items-center gap-3">
-          <Link
-            to="/"
-            className="flex items-center gap-1.5 text-[#888] hover:text-accent transition-colors group shrink-0"
-          >
-            <ArrowLeft size={16} className="group-hover:-translate-x-0.5 transition-transform" />
-            <span className="text-sm font-medium hidden sm:inline">Back</span>
-          </Link>
+      <Navbar />
 
-          <Link to="/" className="flex items-center no-tap-highlight select-none shrink-0">
-            <span className="font-black text-[18px] text-white leading-none tracking-tight">After</span>
-            <span className="ml-1 font-black text-[16px] px-[6px] py-[1px] bg-accent text-black rounded leading-snug tracking-tight">Dark</span>
-          </Link>
+      <main className="flex-1 pt-32 lg:pt-24 pb-10 px-4 sm:px-6 max-w-[1640px] w-full mx-auto relative z-10">
+        {/* Top Utility & Liquid Glass Breadcrumb Row */}
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 pt-1">
+          <nav className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/80 dark:bg-[#161618]/80 backdrop-blur-xl border border-black/[0.06] dark:border-white/[0.08] text-xs text-[#86868b] dark:text-[#98989d] min-w-0">
+            <Link to="/" className="hover:text-slate-950 dark:hover:text-white transition-colors font-medium shrink-0">Discover</Link>
+            <ChevronRight size={13} className="shrink-0 opacity-60" />
+            <span className="shrink-0">{isVideo ? 'Videos' : 'Photos'}</span>
+            <ChevronRight size={13} className="shrink-0 opacity-60" />
+            <span className="text-slate-950 dark:text-white font-semibold truncate max-w-[180px] sm:max-w-sm">
+              {title}
+            </span>
+          </nav>
 
-          <div className="flex-1 min-w-0">
-            {media && <p className="text-[#bbb] text-sm font-medium truncate">{title}</p>}
-          </div>
-
-          {media && (
-            <div className="flex items-center gap-2 shrink-0">
-              <button onClick={handleCopy} className="flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#222] hover:bg-[#2a2a2a] text-[#aaa] text-[12px] border border-[#333] transition-colors">
-                {copied ? <CheckCircle2 size={13} className="text-green-400" /> : <Copy size={13} />}
-                <span className="hidden sm:inline">{copied ? 'Copied!' : 'Copy'}</span>
-              </button>
-              <a
-                href={api.fileUrl(media.message_id)}
-                download
-                className="flex items-center gap-1.5 h-8 px-3 rounded-lg bg-accent hover:bg-accent-hover text-black text-[12px] font-bold transition-colors"
+          <div className="flex items-center gap-2">
+            <Tooltip label="Go back" position="bottom">
+              <motion.button
+                whileTap={{ scale: 0.95 }}
+                onClick={() => navigate(-1)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white dark:bg-[#161618] border border-black/[0.08] dark:border-white/[0.1] hover:bg-black/[0.04] dark:hover:bg-white/[0.08] text-xs font-medium text-[#1d1d1f] dark:text-white transition-colors cursor-pointer"
               >
-                <Download size={13} />
-                <span className="hidden sm:inline">Download</span>
-              </a>
-            </div>
-          )}
-        </div>
-      </div>
+                <ArrowLeft size={13} />
+                <span>Back</span>
+              </motion.button>
+            </Tooltip>
 
-      {/* ── Content ── */}
-      {loading ? (
-        <div className="max-w-[1400px] mx-auto px-4 md:px-6 py-6">
-          <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-5">
-            <div className="aspect-video shimmer-bg rounded-xl" />
-            <div className="space-y-3">
-              <div className="h-28 shimmer-bg rounded-xl" />
-              <div className="h-44 shimmer-bg rounded-xl" />
-            </div>
+            <Tooltip label={theaterMode ? 'Exit theater' : 'Theater mode'} position="bottom">
+              <motion.button
+                whileTap={{ scale: 0.95 }}
+                onClick={() => setTheaterMode((t) => !t)}
+                className={`hidden xl:inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium transition-all ${
+                  theaterMode
+                    ? 'bg-[#1d1d1f] dark:bg-white text-white dark:text-black shadow-sm'
+                    : 'bg-white dark:bg-[#161618] border border-black/[0.08] dark:border-white/[0.1] text-[#1d1d1f] dark:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.08]'
+                }`}
+              >
+                <Maximize2 size={13} />
+                <span>Theater</span>
+              </motion.button>
+            </Tooltip>
+
+            {related.length > 0 && (
+              <Tooltip label="Next random video" position="bottom-end">
+                <motion.button
+                  whileTap={{ scale: 0.95 }}
+                  onClick={playNextItem}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-[#1d1d1f] dark:bg-white text-white dark:text-[#1d1d1f] text-xs font-semibold hover:opacity-90 transition-opacity cursor-pointer"
+                >
+                  <span>Next</span>
+                  <SkipForward size={13} />
+                </motion.button>
+              </Tooltip>
+            )}
           </div>
         </div>
-      ) : !media ? (
-        <div className="min-h-[60vh] flex flex-col items-center justify-center gap-4">
-          <Film size={48} className="text-[#333]" />
-          <p className="text-[#666] text-lg">Media not found</p>
-          <Link to="/" className="flex items-center gap-2 h-9 px-4 rounded-lg bg-accent text-black text-sm font-bold">
-            <ArrowLeft size={15} /> Back to Gallery
-          </Link>
-        </div>
-      ) : (
-        <div className="max-w-[1400px] mx-auto px-4 md:px-6 py-5">
-          <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] xl:grid-cols-[1fr_320px] gap-5">
 
-            {/* ── Player column ── */}
-            <div className="card-appear">
-
-              {/* Player box */}
-              <div className="relative bg-black rounded-xl overflow-hidden aspect-video">
-                {isVideo ? (
-                  <>
-                    {videoBuffering && (
-                      <div className="absolute inset-0 flex items-center justify-center z-10 pointer-events-none">
-                        <div className="w-12 h-12 rounded-full bg-black/60 flex items-center justify-center border border-white/10">
-                          <div className="w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin" />
-                        </div>
-                      </div>
-                    )}
-                    <video
-                      key={media.message_id}
-                      src={api.fileUrl(media.message_id)}
-                      poster={api.thumbUrl(media.message_id)}
-                      controls
-                      playsInline
-                      preload="metadata"
-                      className="w-full h-full object-contain"
-                      onCanPlay={() => setVideoBuffering(false)}
-                      onPlaying={() => setVideoBuffering(false)}
-                      onWaiting={() => setVideoBuffering(true)}
-                      onError={(e) => {
-                        if (e.target?.error?.code !== 1) {
-                          setVideoBuffering(false)
-                          addToast('Video failed to load — try downloading', 'error')
-                        }
-                      }}
+        {loading ? (
+          <WatchSkeleton />
+        ) : !media ? (
+          <div className="text-center py-20 rounded-2xl bg-white dark:bg-[#161618] border border-black/[0.06] dark:border-white/[0.08]">
+            <p className="text-base font-semibold text-slate-900 dark:text-white">Media not found</p>
+            <Link to="/" className="inline-block mt-4 px-5 py-2 rounded-full bg-[#1d1d1f] dark:bg-white text-white dark:text-[#1d1d1f] text-xs font-semibold hover:opacity-90 transition-opacity">
+              Return to Discover
+            </Link>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
+            {/* Main Player + Details + Comments */}
+            <div className={`${theaterMode ? 'xl:col-span-12' : 'xl:col-span-8'} space-y-5`}>
+              {/* Liquid Glass Bezel Player Stage */}
+              <div
+                onContextMenu={(e) => e.preventDefault()}
+                className="relative rounded-2xl overflow-hidden bg-black border border-black/[0.06] dark:border-white/[0.08] shadow-xl shadow-black/10 dark:shadow-black/50"
+              >
+                <div className="rounded-[18px] overflow-hidden bg-black">
+                  {isVideo ? (
+                    <CustomVideoPlayer
+                      src={api.fileUrl(media)}
+                      poster={media.thumb_url || api.thumbUrl(media)}
+                      sourceWidth={media.width || 0}
+                      sourceHeight={media.height || 0}
+                      theaterMode={theaterMode}
+                      onToggleTheater={() => setTheaterMode((t) => !t)}
+                      onEnded={() => { if (autoplayNext) playNextItem() }}
                     />
-                  </>
-                ) : (
-                  <img
-                    src={api.fileUrl(media.message_id)}
-                    alt={title}
-                    className={`w-full h-full object-contain transition-transform duration-300
-                                ${imgZoomed ? 'scale-150 cursor-zoom-out' : 'cursor-zoom-in'}`}
-                    onClick={() => setImgZoomed((z) => !z)}
-                    onError={(e) => { e.target.src = api.thumbUrl(media.message_id) }}
-                  />
-                )}
-              </div>
-
-              {/* Title */}
-              <div className="mt-4">
-                <div className="flex items-start gap-2 mb-1">
-                  <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 mt-0.5
-                                   ${isVideo ? 'bg-blue-500/15 text-blue-400' : 'bg-pink-500/15 text-pink-400'}`}>
-                    {isVideo ? 'VIDEO' : 'PHOTO'}
-                  </span>
-                  <h1 className="text-white font-semibold text-[15px] leading-snug">{title}</h1>
+                  ) : (
+                    <div
+                      onClick={() => setImgZoomed((z) => !z)}
+                      className="relative min-h-[280px] flex items-center justify-center bg-black cursor-zoom-in p-2"
+                    >
+                      {!fullImgLoaded && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-black">
+                          <div className="w-7 h-7 rounded-full border-2 border-white/25 border-t-white animate-spin" />
+                        </div>
+                      )}
+                      <img
+                        src={api.fileUrl(media)}
+                        alt={title}
+                        draggable={false}
+                        onLoad={() => setFullImgLoaded(true)}
+                        onError={() => setFullImgLoaded(true)}
+                        onContextMenu={(e) => e.preventDefault()}
+                        className={`transition-all duration-300 rounded-xl ${
+                          fullImgLoaded ? 'opacity-100' : 'opacity-0'
+                        } ${
+                          imgZoomed ? 'max-h-none scale-105 cursor-zoom-out' : 'max-h-[80vh] object-contain'
+                        }`}
+                      />
+                    </div>
+                  )}
                 </div>
-                {media.caption && media.caption !== title && (
-                  <p className="text-[#666] text-sm mt-1 ml-[42px]">{media.caption}</p>
-                )}
-                {media.ai_description && (
-                  <p className="text-[#555] text-sm italic mt-2 leading-relaxed ml-[42px]">{media.ai_description}</p>
-                )}
               </div>
 
-              {/* Action row */}
-              <div className="flex items-center gap-2 mt-4 pb-5 border-b border-[#222]">
-                <a
-                  href={api.fileUrl(media.message_id)}
-                  download
-                  className="flex items-center gap-1.5 h-9 px-4 rounded-lg bg-accent hover:bg-accent-hover text-black text-[13px] font-bold transition-colors"
-                >
-                  <Download size={14} />
-                  Download
-                </a>
-                <button
-                  onClick={handleCopy}
-                  className="flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#1e1e1e] hover:bg-[#252525] text-[#aaa] text-[13px] border border-[#333] transition-colors"
-                >
-                  {copied ? <CheckCircle2 size={14} className="text-green-400" /> : <Copy size={14} />}
-                  {copied ? 'Copied!' : 'Copy URL'}
-                </button>
-                <a
-                  href={api.fileUrl(media.message_id)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex items-center gap-1.5 h-9 px-3 rounded-lg bg-[#1e1e1e] hover:bg-[#252525] text-[#aaa] text-[13px] border border-[#333] transition-colors"
-                  title="Open in new tab"
-                >
-                  <ExternalLink size={14} />
-                </a>
-              </div>
+              {/* Info & Engagement Liquid Glass Card */}
+              <div className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-[#161618] border border-black/[0.06] dark:border-white/[0.08] space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="space-y-2.5 flex-1 min-w-[240px]">
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
+                      <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.06] text-[#1d1d1f] dark:text-white">
+                        {isVideo ? <Film size={11} /> : <ImageIcon size={11} />}
+                        {isVideo ? 'Video' : 'Photo'}
+                      </span>
+                      {quality && (
+                        <span className="px-3 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.06] text-[#515154] dark:text-[#d1d1d6]">
+                          {quality}
+                        </span>
+                      )}
+                      {media.mime_type && (
+                        <span className="px-3 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.06] text-[#515154] dark:text-[#d1d1d6] uppercase">
+                          {media.mime_type.split('/')[1] || media.mime_type}
+                        </span>
+                      )}
+                    </div>
 
-              {/* Related grid */}
-              {related.length > 0 && (
-                <div className="mt-5">
-                  <div className="flex items-center gap-3 mb-3">
-                    <h2 className="text-white font-bold text-sm shrink-0">More</h2>
-                    <div className="flex-1 h-px bg-[#222]" />
+                    <h1 className="text-lg sm:text-2xl font-semibold tracking-tight text-slate-950 dark:text-white leading-snug">
+                      {title}
+                    </h1>
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-                    {related.slice(0, 12).map((r) => (
-                      <RelatedCard key={r.message_id} item={r} />
-                    ))}
+
+                  {/* Liquid Droplet Pill Actions */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-black/[0.04] dark:bg-white/[0.06] text-xs font-medium text-[#1d1d1f] dark:text-white tabular-nums">
+                      <Eye size={14} className="text-[#86868b] dark:text-[#98989d]" />
+                      <span>{views.toLocaleString()}</span>
+                    </div>
+
+                    <Tooltip label={liked ? 'Unlike' : 'Like'} position="top">
+                      <motion.button
+                        whileTap={{ scale: 0.88 }}
+                        onClick={handleToggleLike}
+                        disabled={liking}
+                        className={`flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-medium transition-all ${
+                          liked
+                            ? 'bg-gradient-to-b from-rose-400 to-rose-600 text-white border border-rose-200/60 shadow-[0_6px_20px_rgba(244,63,94,0.42),inset_0_1px_1px_rgba(255,255,255,0.6)]'
+                            : 'bg-black/[0.04] dark:bg-white/[0.08] hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-[#1d1d1f] dark:text-white'
+                        }`}
+                      >
+                        <Heart size={14} className={liked ? 'fill-white' : ''} />
+                        <span className="tabular-nums">{likes.toLocaleString()}</span>
+                      </motion.button>
+                    </Tooltip>
+
+                    <Tooltip label="Copy link" position="top">
+                      <motion.button
+                        whileTap={{ scale: 0.94 }}
+                        onClick={handleCopyLink}
+                        className="flex items-center gap-1.5 px-4 py-2 rounded-full bg-black/[0.04] dark:bg-white/[0.08] hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-xs font-medium text-[#1d1d1f] dark:text-white transition-colors cursor-pointer"
+                      >
+                        <Share2 size={14} />
+                        <span className="hidden sm:inline">Share</span>
+                      </motion.button>
+                    </Tooltip>
                   </div>
                 </div>
-              )}
+
+                {(media.ai_description || media.caption) && (
+                  <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-300 leading-relaxed pt-3 border-t border-white/60 dark:border-white/10">
+                    {media.ai_description || media.caption}
+                  </p>
+                )}
+
+                {/* Date */}
+                <div className="pt-1 flex items-center">
+                  <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/[0.04] dark:bg-white/[0.06] text-xs text-[#6e6e73] dark:text-[#98989d]">
+                    <Calendar size={13} className="text-[#1d1d1f] dark:text-white shrink-0" />
+                    <span>{formatDate(media.timestamp || media.ai_title_generated_at) || 'Recent'}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Comments Card */}
+              <div className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-[#161618] border border-black/[0.06] dark:border-white/[0.08] space-y-4">
+                <h2 className="text-sm font-semibold text-[#1d1d1f] dark:text-white flex items-center gap-2">
+                  <MessageCircle size={16} className="text-[#1d1d1f] dark:text-white" />
+                  <span>Comments ({comments.length})</span>
+                </h2>
+
+                <form onSubmit={handleAddComment} className="flex flex-col sm:flex-row gap-2.5">
+                  {!identity.isTelegram && (
+                    <input
+                      type="text"
+                      value={authorName}
+                      onChange={(e) => setAuthorName(e.target.value)}
+                      placeholder="Your name"
+                      maxLength={40}
+                      className="sm:w-40 h-10 px-4 rounded-full bg-black/[0.04] dark:bg-white/[0.06] border border-black/[0.06] dark:border-white/[0.08] text-xs text-[#1d1d1f] dark:text-white placeholder-[#86868b] focus:outline-none focus:ring-2 focus:ring-black/15 dark:focus:ring-white/20"
+                    />
+                  )}
+                  <div className="flex-1 flex gap-2">
+                    <input
+                      type="text"
+                      value={commentText}
+                      onChange={(e) => setCommentText(e.target.value)}
+                      placeholder="Add a comment..."
+                      maxLength={500}
+                      className="flex-1 h-10 px-4 rounded-full bg-black/[0.04] dark:bg-white/[0.06] border border-black/[0.06] dark:border-white/[0.08] text-sm text-[#1d1d1f] dark:text-white placeholder-[#86868b] focus:outline-none focus:ring-2 focus:ring-black/15 dark:focus:ring-white/20"
+                    />
+                    <motion.button
+                      whileTap={{ scale: 0.95 }}
+                      type="submit"
+                      disabled={!commentText.trim() || submittingComment}
+                      className="px-5 h-10 rounded-full bg-[#1d1d1f] dark:bg-white text-white dark:text-[#1d1d1f] text-xs font-semibold flex items-center gap-1.5 hover:opacity-90 transition-opacity disabled:opacity-40 cursor-pointer"
+                    >
+                      <Send size={13} />
+                      <span>Post</span>
+                    </motion.button>
+                  </div>
+                </form>
+
+                <div className="space-y-2.5 pt-2">
+                  {comments.length === 0 ? (
+                    <p className="text-xs text-slate-500 dark:text-slate-400 py-4 text-center">No comments yet.</p>
+                  ) : (
+                    <AnimatePresence initial={false}>
+                      {comments.map((c) => (
+                        <motion.div
+                          key={c.id}
+                          initial={{ opacity: 0, y: 6 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, scale: 0.96 }}
+                          transition={{ duration: 0.16 }}
+                          className="p-3.5 rounded-2xl bg-black/[0.03] dark:bg-white/[0.04] border border-black/[0.05] dark:border-white/[0.06] flex items-start justify-between gap-3"
+                        >
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex items-center gap-2 text-xs">
+                              <span className="font-semibold text-slate-900 dark:text-white">{c.author_name}</span>
+                              <span className="text-[10px] text-slate-500 dark:text-slate-400">{c.created_at}</span>
+                            </div>
+                            <p className="text-sm text-slate-700 dark:text-slate-200 break-words">{c.content}</p>
+                          </div>
+                          {c.visitor_id === identity.visitorId && (
+                            <Tooltip label="Delete" position="left">
+                              <button
+                                onClick={() => setConfirmDeleteId(c.id)}
+                                className="p-1.5 rounded-full text-slate-400 hover:text-rose-500 hover:bg-white/40 dark:hover:bg-white/10 transition-colors shrink-0"
+                                title="Delete comment"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </Tooltip>
+                          )}
+                        </motion.div>
+                      ))}
+                    </AnimatePresence>
+                  )}
+                </div>
+              </div>
             </div>
 
-            {/* ── Sidebar ── */}
-            <div className="flex flex-col gap-3 card-appear" style={{ animationDelay: '60ms' }}>
-
-              {/* Details */}
-              <div className="bg-[#1a1a1a] border border-[#2a2a2a] rounded-xl p-4">
-                <p className="text-[#444] text-[10px] font-bold uppercase tracking-wider mb-3">Details</p>
-                <div className="space-y-2.5">
-                  {media.width && media.height && (
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <Monitor size={12} className="text-accent" />
-                        <span className="text-[#666] text-xs">Resolution</span>
-                      </div>
-                      <span className="text-[#ccc] text-xs font-medium">{media.width}×{media.height}</span>
-                    </div>
-                  )}
-                  {media.file_size > 0 && (
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <HardDrive size={12} className="text-green-400" />
-                        <span className="text-[#666] text-xs">Size</span>
-                      </div>
-                      <span className="text-[#ccc] text-xs font-medium">{formatBytes(media.file_size)}</span>
-                    </div>
-                  )}
-                  {isVideo && media.duration > 0 && (
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <Clock size={12} className="text-blue-400" />
-                        <span className="text-[#666] text-xs">Duration</span>
-                      </div>
-                      <span className="text-[#ccc] text-xs font-medium">{formatDuration(media.duration)}</span>
-                    </div>
-                  )}
-                  {media.timestamp && (
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <Calendar size={12} className="text-pink-400" />
-                        <span className="text-[#666] text-xs">Date</span>
-                      </div>
-                      <span className="text-[#ccc] text-xs font-medium">{formatDate(media.timestamp)}</span>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Actions */}
-              <div className="bg-[#1a1a1a] border border-[#2a2a2a] rounded-xl p-4 flex flex-col gap-2">
-                <a
-                  href={api.fileUrl(media.message_id)}
-                  download
-                  className="flex items-center justify-center gap-2 h-10 rounded-lg bg-accent hover:bg-accent-hover text-black text-sm font-bold transition-colors"
-                >
-                  <Download size={15} />
-                  Download File
-                </a>
+            {/* Up Next Liquid Glass Sidebar */}
+            <aside className={`${theaterMode ? 'xl:col-span-12' : 'xl:col-span-4'} space-y-3`}>
+              <div className="flex items-center justify-between px-1">
+                <h2 className="text-sm font-semibold text-slate-950 dark:text-white">Up Next</h2>
                 <button
-                  onClick={handleCopy}
-                  className="flex items-center justify-center gap-2 h-10 rounded-lg bg-[#222] hover:bg-[#2a2a2a] text-[#aaa] text-sm border border-[#333] transition-colors"
+                  onClick={() => setAutoplayNext((a) => !a)}
+                  className={`px-3.5 py-1 rounded-full text-[11px] font-semibold transition-all ${
+                    autoplayNext
+                      ? 'bg-[#1d1d1f] dark:bg-white text-white dark:text-[#1d1d1f]'
+                      : 'bg-black/[0.04] dark:bg-white/[0.06] text-[#86868b] dark:text-[#98989d] hover:text-[#1d1d1f] dark:hover:text-white'
+                  }`}
                 >
-                  {copied ? <CheckCircle2 size={15} className="text-green-400" /> : <Copy size={15} />}
-                  {copied ? 'Copied!' : 'Copy Link'}
+                  Autoplay {autoplayNext ? 'On' : 'Off'}
                 </button>
-                <a
-                  href={api.fileUrl(media.message_id)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex items-center justify-center gap-2 h-10 rounded-lg bg-[#222] hover:bg-[#2a2a2a] text-[#aaa] text-sm border border-[#333] transition-colors"
-                >
-                  <ExternalLink size={15} />
-                  Open in New Tab
-                </a>
               </div>
 
-              {/* Type info */}
-              <div className="bg-[#1a1a1a] border border-[#2a2a2a] rounded-xl p-4">
-                <div className="flex items-center gap-3">
-                  {isVideo
-                    ? <Film size={20} className="text-blue-400 shrink-0" />
-                    : <Image size={20} className="text-pink-400 shrink-0" />
-                  }
-                  <div>
-                    <p className="text-white text-sm font-semibold">{isVideo ? 'Video' : 'Photo'}</p>
-                    <p className="text-[#555] text-xs">{media.file_name || 'Unknown file'}</p>
-                  </div>
-                </div>
+              <div className={theaterMode ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3' : 'space-y-2.5'}>
+                {related.map((item) => (
+                  <RelatedCard key={item.message_id} item={item} />
+                ))}
               </div>
-            </div>
+            </aside>
           </div>
-        </div>
-      )}
+        )}
+      </main>
+
+      {/* Liquid Glass Delete Comment Confirmation Modal */}
+      <AnimatePresence>
+        {confirmDeleteId !== null && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/35 dark:bg-black/60 backdrop-blur-md"
+            onClick={() => setConfirmDeleteId(null)}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.94, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.94, y: 8 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-xs rounded-3xl bg-white/95 dark:bg-[#1c1c1e]/95 backdrop-blur-2xl border border-black/[0.08] dark:border-white/[0.1] shadow-2xl p-5 space-y-4 text-center"
+            >
+              <div className="space-y-1">
+                <h3 className="text-sm font-semibold text-slate-950 dark:text-white">Delete Comment?</h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400">This cannot be undone.</p>
+              </div>
+              <div className="flex gap-2">
+                <button
+                  onClick={() => setConfirmDeleteId(null)}
+                  className="flex-1 py-2 rounded-full bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.1] dark:hover:bg-white/[0.14] text-xs font-medium text-[#1d1d1f] dark:text-white transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={() => handleDeleteComment(confirmDeleteId)}
+                  className="flex-1 py-2 rounded-full bg-gradient-to-b from-rose-400 to-rose-600 text-xs font-semibold text-white shadow-[0_4px_16px_rgba(244,63,94,0.4)]"
+                >
+                  Delete
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <Footer />
     </div>
   )
 }

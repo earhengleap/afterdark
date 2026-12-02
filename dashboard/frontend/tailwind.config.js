@@ -1,5 +1,6 @@
 /** @type {import('tailwindcss').Config} */
 export default {
+  darkMode: 'class',
   content: [
     './index.html',
     './src/**/*.{js,ts,jsx,tsx}',
@@ -15,10 +16,10 @@ export default {
           bg: '#0d0d0d',
         },
         accent: {
-          DEFAULT: '#ffffff',
-          hover: '#e5e5e5',
-          glow: 'rgba(255,255,255,0.15)',
-          muted: 'rgba(255,255,255,0.08)',
+          DEFAULT: '#ff9000',
+          hover: '#ff9e1b',
+          glow: 'rgba(255,144,0,0.25)',
+          muted: 'rgba(255,144,0,0.12)',
         },
         text: {
           primary: '#ffffff',

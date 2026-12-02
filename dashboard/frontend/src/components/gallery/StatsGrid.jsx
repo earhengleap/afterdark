@@ -35,8 +35,8 @@ export default function StatsGrid() {
       </div>
       <div className="h-3 w-px bg-[#2a2a2a] shrink-0" />
       <div className="flex items-center gap-1.5 shrink-0">
-        <Film size={13} className="text-blue-400" />
-        <span className="text-[13px] font-bold text-blue-400 tabular-nums">{videos.toLocaleString()}</span>
+        <Film size={13} className="text-[#1d1d1f] dark:text-white" />
+        <span className="text-[13px] font-bold text-[#1d1d1f] dark:text-white tabular-nums">{videos.toLocaleString()}</span>
         <span className="text-[11px] text-[#444]">videos</span>
       </div>
       <div className="h-3 w-px bg-[#2a2a2a] shrink-0" />

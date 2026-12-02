@@ -7,11 +7,12 @@ import json
 import urllib.request
 import urllib.parse
 from pathlib import Path
-from pyrogram import Client, filters
+from typing import Optional, List, Dict, Tuple, Any
+from pyrogram import Client, enums, filters
 from pyrogram.types import Message, InputMediaPhoto, InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 from datetime import datetime
 
-from config.settings import BOT_VERSION, VERSION_DATE, BOT_NAME, BOT_TOKEN, WEB_APP_URL
+from config.settings import BOT_VERSION, VERSION_DATE, BOT_NAME, BOT_TOKEN, WEB_APP_URL, COOKIE_FILE
 from core.log_manager import LogManager
 from core.file_manager import FileManager
 from core.metrics import metrics
@@ -50,6 +51,7 @@ from core.videy_uploader import VideyUploader
 from core.videy_links import add_videy_link, get_videy_links
 from core.media.video_processor import VideoProcessor
 from core.formatting.videy_formatter import format_videy_message
+from core.formatting.formatters import Formatter
 from handlers.ai_handler import AIHandler
 from resources.messages import Messages
 from resources.keyboards import Keyboards
@@ -154,12 +156,24 @@ def _is_twa_public_url_healthy(url: str) -> bool:
 
     health_url = normalized + "/api/health"
     try:
-        with urllib.request.urlopen(health_url, timeout=8) as response:
+        import ssl
+        ctx = ssl._create_unverified_context()
+        with urllib.request.urlopen(health_url, timeout=5, context=ctx) as response:
             if response.status != 200:
                 return False
             body = json.loads(response.read().decode("utf-8"))
         return bool(body.get("ok"))
     except Exception:
+        # Local ISP DNS may not resolve *.trycloudflare.com yet even while the tunnel is live for Telegram;
+        # fall back to verifying the local dashboard server on TWA_PORT is healthy.
+        twa_port = os.getenv("TWA_PORT", "5000").strip() or "5000"
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{twa_port}/api/health", timeout=2) as resp:
+                if resp.status == 200:
+                    body = json.loads(resp.read().decode("utf-8"))
+                    return bool(body.get("ok"))
+        except Exception:
+            pass
         return False
 
 
@@ -179,7 +193,7 @@ def _discover_twa_public_url() -> str | None:
     return None
 
 
-def _set_chat_menu_button(chat_id: int, web_app_url: str, text: str = "Open Vault") -> None:
+def _set_chat_menu_button(chat_id: int, web_app_url: str, text: str = "Open AfterDark") -> None:
     menu_button = {
         "type": "web_app",
         "text": text,
@@ -224,7 +238,7 @@ def _mini_app_inline_keyboard(web_app_url: str) -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton(
-                    "Open Vault (Mini App)",
+                    "Open AfterDark (Mini App)",
                     web_app=WebAppInfo(url=web_app_url.rstrip("/") + "/"),
                 )
             ]
@@ -318,27 +332,28 @@ def format_url_for_display(url: str) -> str:
 def build_status_callback(status_msg: Message, title: str):
     """Build a throttled async status callback for dynamic progress updates."""
     state = {"last_ts": 0.0, "last_pct": -1, "tick": 0}
-    spinner = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇"]
+    spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
     async def _callback(percent: int, stage: str):
         now = time.time()
-        # Throttle frequent updates to avoid Telegram flood limits.
-        if percent < 100 and state["last_pct"] == percent and (now - state["last_ts"]) < 0.5:
-            return
-        if percent < 100 and (now - state["last_ts"]) < 0.4:
+        # Throttle frequent updates to avoid Telegram flood limits (1.25s interval).
+        if percent < 100 and (now - state["last_ts"]) < 1.25:
             return
         state["tick"] += 1
 
         clamped = max(0, min(100, int(percent)))
         filled = int((clamped / 100) * 12)
-        bar = ("█" * filled) + ("░" * (12 - filled))
-        spin = spinner[state["tick"] % len(spinner)] if clamped < 100 else "✓"
+        bar = ("▰" * filled) + ("▱" * (12 - filled))
+        spin = spinner[state["tick"] % len(spinner)] if clamped < 100 else "✅"
+        
         text = (
-            f"{title}\n\n"
-            f"🔄 **Status:** {spin} Working...\n"
-            f"🧩 **Step:** {stage}\n"
-            f"📊 **Progress:** `{bar}` **{clamped}%**\n"
-            "⏳ Please wait, your files are being prepared."
+            f"⚡ **AFTERDARK MEDIA ENGINE**\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📌 **Task:** {title}\n"
+            f"🔄 **Status:** `{spin}` {stage}\n\n"
+            f"`{bar}` **{clamped}%**\n\n"
+            f"⏳ *Processing and packaging high-fidelity assets...*\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         )
         try:
             await status_msg.edit_text(text, disable_web_page_preview=True)
@@ -349,8 +364,8 @@ def build_status_callback(status_msg: Message, title: str):
 
     return _callback
 
-async def send_videos_to_user(video_paths: list, message: Message, user_id: int, x_username: str, url: str, username: str, app: Client):
-    """Send multiple videos to user with proper formatting"""
+async def send_videos_to_user(video_paths: list, message: Message, user_id: int, x_username: str, url: str, username: str, app: Client, status_msg: Optional[Message] = None):
+    """Send multiple videos to user with proper formatting and live upload progress"""
     global user_downloads
     
     total_videos = len(video_paths)
@@ -369,9 +384,11 @@ async def send_videos_to_user(video_paths: list, message: Message, user_id: int,
             file_name = os.path.basename(video_path)
             
             try:
-                width, height = VideoProcessor.get_resolution(video_path)
-                resolution_text = f"{width}x{height}" if width and height else "Unknown"
-            except:
+                width, height = await asyncio.to_thread(VideoProcessor.get_resolution, video_path)
+                if not width or not height:
+                    width, height = 720, 1280
+                resolution_text = f"{width}x{height}"
+            except Exception:
                 width, height = 720, 1280
                 resolution_text = "Unknown"
             
@@ -436,10 +453,64 @@ async def send_videos_to_user(video_paths: list, message: Message, user_id: int,
                 logger.info(f"Videy CDN link not created for {file_name}")
 
             # Generate thumbnail for better UX
-            from core.media.video_processor import VideoProcessor
-            thumb_path = await VideoProcessor.generate_thumbnail(video_path)
-            
+            thumb_path = None
             try:
+                from core.media.video_processor import VideoProcessor
+                generated_thumb = await VideoProcessor.generate_thumbnail(video_path)
+                if generated_thumb and os.path.exists(generated_thumb) and os.path.getsize(generated_thumb) > 0:
+                    thumb_path = generated_thumb
+            except Exception as e:
+                logger.debug(f"Failed to generate thumbnail: {e}")
+
+            # Real-time Telegram upload progress tracking
+            last_upload_edit = [0.0]
+            upload_spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+            spin_idx = [0]
+
+            async def _telegram_upload_progress(current: int, total_b: int):
+                try:
+                    now = time.time()
+                    if (now - last_upload_edit[0]) < 1.25 and current < total_b:
+                        return
+                    last_upload_edit[0] = now
+                    spin_idx[0] += 1
+                    pct = int((current / total_b) * 100) if total_b > 0 else 0
+                    filled = int((pct / 100) * 12)
+                    bar = ("▰" * filled) + ("▱" * (12 - filled))
+                    sp = upload_spinner[spin_idx[0] % len(upload_spinner)]
+
+                    clean_name = os.path.basename(video_path)
+                    if len(clean_name) > 32:
+                        clean_name = clean_name[:29] + "..."
+
+                    try:
+                        curr_str = Formatter.size(current)
+                        tot_str = Formatter.size(total_b)
+                    except Exception:
+                        curr_str = f"{current / (1024*1024):.1f} MB"
+                        tot_str = f"{total_b / (1024*1024):.1f} MB"
+
+                    up_text = (
+                        f"⚡ **AFTERDARK DISPATCHER**\n"
+                        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"📦 **Queue Item:** `{idx}/{total_videos}`\n"
+                        f"🎬 **File:** `{clean_name}`\n"
+                        f"🔄 **Status:** `{sp}` Uploading to Telegram...\n\n"
+                        f"`{bar}` **{pct}%**\n\n"
+                        f"💾 **Uploaded:** `{curr_str}` / `{tot_str}`\n"
+                        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"🚀 *Delivering video stream directly to your chat...*"
+                    )
+                    if status_msg:
+                        await status_msg.edit_text(up_text, disable_web_page_preview=True)
+                except Exception:
+                    pass
+
+            try:
+                try:
+                    await app.send_chat_action(message.chat.id, enums.ChatAction.UPLOAD_VIDEO)
+                except Exception:
+                    pass
                 sent_msg = await app.send_video(
                     chat_id=message.chat.id,
                     video=video_path,
@@ -448,7 +519,8 @@ async def send_videos_to_user(video_paths: list, message: Message, user_id: int,
                     height=height,
                     supports_streaming=True,
                     caption=caption,
-                    reply_markup=Keyboards.single_video_upload(video_key, user_id=user_id)
+                    reply_markup=Keyboards.single_video_upload(video_key, user_id=user_id),
+                    progress=_telegram_upload_progress if status_msg else None
                 )
             finally:
                 if thumb_path and os.path.exists(thumb_path):
@@ -477,7 +549,7 @@ async def send_videos_to_user(video_paths: list, message: Message, user_id: int,
             logger.info(f"Sent video {idx}/{total_videos}: {file_name}")
             
         except Exception as e:
-            logger.error(f"Error sending video {idx}/{total_videos}: {e}")
+            logger.error(f"Error sending video {idx}/{total_videos}: {e}", exc_info=True)
             await message.reply_text(
                 f"❌ **Error Sending Video {idx}/{total_videos}**\n\n"
                 f"📁 **File:** `{os.path.basename(video_path)}`\n"
@@ -503,6 +575,13 @@ async def send_videos_to_user(video_paths: list, message: Message, user_id: int,
         if current.strip():
             await message.reply_text(current, disable_web_page_preview=False)
 
+    # Clean up status message now that delivery is complete
+    if status_msg:
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
 async def process_shared_url(client: Client, message: Message, url: str, user_id: int, username: str):
     """
     Process URL shared via deep link and auto-download content
@@ -517,9 +596,14 @@ async def process_shared_url(client: Client, message: Message, url: str, user_id
     try:
         # Try video download first
         status_msg = await message.reply_text(
-            f"📥 **Downloading Video...**\n\n"
-            f"🔗 Source: `{url[:50]}...`\n"
-            f"⏳ This may take a moment..."
+            f"⚡ **AFTERDARK DOWNLOAD ENGINE**\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🔗 **Target:** `{url[:50]}...`\n"
+            f"🔄 **Status:** `⠋` Initializing shared download...\n\n"
+            f"`▰▱▱▱▱▱▱▱▱▱▱▱` **10%**\n\n"
+            f"⏳ *Preparing real-time media stream pipeline...*\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+            disable_web_page_preview=True
         )
         
         # Extract X Username for caption
@@ -534,18 +618,12 @@ async def process_shared_url(client: Client, message: Message, url: str, user_id
         )
         
         if video_paths and len(video_paths) > 0:
-            # Send videos to user
-            await safe_edit_text(status_msg, f"📤 **Sending {len(video_paths)} video(s)...**")
-            
-            # Use existing send function which handles formatting and buttons
+            # Use existing send function which handles formatting, upload progress, and buttons
             try:
-                await send_videos_to_user(video_paths, message, user_id, x_username, url, username, client)
+                await send_videos_to_user(video_paths, message, user_id, x_username, url, username, client, status_msg=status_msg)
             except Exception as e:
                 logger.error(f"Error sending video: {e}")
                 await safe_edit_text(status_msg, f"❌ Error sending video: {str(e)[:100]}")
-                return
-            
-            await status_msg.delete()
             return
         
         # Try image download
@@ -595,6 +673,7 @@ def setup_command_handlers(app: Client):
     @app.on_message(filters.private & filters.command("start"))
     async def start_handler(client: Client, message: Message) -> None:
         """Handle /start command with deep link support"""
+        from core.database import history_db
         user_id = message.from_user.id
         user_name = message.from_user.first_name
         username = message.from_user.username
@@ -621,7 +700,6 @@ def setup_command_handlers(app: Client):
             
             if decoded_url:
                 # Check for bulk mode
-                from core.database import history_db
                 is_bulk_mode = history_db.get_setting(user_id, "bulk_mode", "0") == "1"
                 
                 if is_bulk_mode:
@@ -649,22 +727,13 @@ def setup_command_handlers(app: Client):
                 await process_shared_url(client, message, decoded_url, user_id, message.from_user.username or user_name)
                 return
         
-        # Normal start message
-        keyboard = Keyboards.main_menu(user_id=user_id)
+        # Normal start message with integrated Mini App dashboard button
+        history_db.set_setting(user_id, "last_start_at", str(int(time.time())))
+        web_app_url = await asyncio.to_thread(_discover_twa_public_url)
+        keyboard = Keyboards.main_menu(user_id=user_id, web_app_url=web_app_url)
         welcome_text = Messages.welcome(user_name, user_id=user_id)
         version_footer = f"\n\n📦 **Version {BOT_VERSION}** • {VERSION_DATE}"
         await message.reply_text(welcome_text + version_footer, reply_markup=keyboard)
-
-        # Fallback launcher: helps when Telegram still caches an old menu button URL.
-        web_app_url = await asyncio.to_thread(_discover_twa_public_url)
-        if web_app_url:
-            try:
-                await message.reply_text(
-                    "Open the Mini App directly:",
-                    reply_markup=_mini_app_inline_keyboard(web_app_url),
-                )
-            except Exception as exc:
-                logger.warning(f"Mini App direct button send failed for chat {user_id}: {exc}")
 
     @app.on_message(filters.private & filters.command(["gallery", "twa", "app"]))
     async def gallery_command_handler(client: Client, message: Message) -> None:
@@ -675,7 +744,7 @@ def setup_command_handlers(app: Client):
         web_app_url = await asyncio.to_thread(_discover_twa_public_url)
         if web_app_url:
             await message.reply_text(
-                "🚀 **AfterDark Gallery**\n\nUse this fresh launcher inside Telegram. If you still see an old Open Vault button, ignore it and use `/gallery`.",
+                "🚀 **AfterDark**\n\nTap below to launch the Mini App inside Telegram.",
                 reply_markup=_mini_app_inline_keyboard(web_app_url),
             )
         else:
@@ -795,7 +864,7 @@ def setup_command_handlers(app: Client):
             
         username = message.command[1].strip().replace("@", "")
         
-        cookies_file = "config/twitter_cookies.txt"
+        cookies_file = COOKIE_FILE
         if not os.path.exists(cookies_file):
             await message.reply_text("❌ System error: Cookie file missing. Cannot authenticate with Twitter.")
             return
@@ -916,7 +985,7 @@ def setup_command_handlers(app: Client):
             media_data = await XMediaService.fetch_media_data(
                 username=username,
                 limit=limit,
-                cookies_file="config/twitter_cookies.txt",
+                cookies_file=COOKIE_FILE,
                 order=order,
             )
             urls = media_data.get("post_urls", [])
@@ -1209,7 +1278,34 @@ def setup_command_handlers(app: Client):
         await track_bot_action("download", user_id, message.from_user.username)
 
         urls = URLExtractor.extract(text)
-        
+
+        # Never treat our own AfterDark website/tunnel links as downloadable video URLs
+        own_twa_url = (_read_cached_twa_public_url() or "").rstrip("/").lower()
+        filtered_urls = []
+        skipped_own_twa = False
+        for u in urls:
+            low = u.lower()
+            if (
+                ".trycloudflare.com" in low
+                or ".lhr.life" in low
+                or (own_twa_url and low.startswith(own_twa_url))
+            ):
+                skipped_own_twa = True
+                continue
+            filtered_urls.append(u)
+        urls = filtered_urls
+
+        if skipped_own_twa and not urls:
+            web_app_url = await asyncio.to_thread(_discover_twa_public_url)
+            if web_app_url:
+                await message.reply_text(
+                    "🚀 **AfterDark Website**\n\nTap below to open the Mini App.",
+                    reply_markup=_mini_app_inline_keyboard(web_app_url),
+                )
+            else:
+                await message.reply_text("⚠️ This is an AfterDark tunnel link and is not a downloadable video.")
+            return
+
         if not urls:
             # If there are no URLs, assume the user is trying to chat with the AI natively
             await AIHandler.process_chat(client, message, text)
@@ -1241,11 +1337,14 @@ def setup_command_handlers(app: Client):
             metrics.increment_downloads()
             
             detection_msg = await message.reply_text(
-                f"🔍 **Bulk URL Detection**\n\n"
-                f"📊 **Detected {len(urls)} URLs**\n"
-                f"👤 **Requested by:** {username}\n"
-                f"🕒 **Time:** {datetime.now().strftime('%H:%M:%S')}\n\n"
-                f"⏳ Starting bulk download process..."
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"🔗 **Bulk Download Detected**\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n\n"
+                f"🔢 **Links:** `{len(urls)}`\n"
+                f"👤 **From:** {username}\n"
+                f"🕒 **Time:** `{datetime.now().strftime('%H:%M:%S')}`\n\n"
+                f"⚙️ **Status:** `Initializing…`",
+                disable_web_page_preview=True
             )
             
             await VideoDownloader.download_multiple(urls, message, user_id, detection_msg)
@@ -1310,17 +1409,15 @@ def setup_command_handlers(app: Client):
                 else:
                     user_downloads[user_id] = paths
                 
-                await status_msg.delete()
-                
                 # Send items INDIVIDUALLY per user request
                 if content_type == "video":
-                    # send_videos_to_user already sends individually
-                    # Create a nice label: u/author in r/subreddit
+                    # send_videos_to_user already sends individually with live upload progress
                     reddit_label = f"u/{author}"
                     if subreddit != "Unknown":
                         reddit_label += f" in r/{subreddit}"
-                    await send_videos_to_user(paths, message, user_id, reddit_label, url, username, client)
+                    await send_videos_to_user(paths, message, user_id, reddit_label, url, username, client, status_msg=status_msg)
                 else:
+                    await status_msg.delete()
                     # Send images individually (avoiding ImageDownloader.send_images_to_user which groups them)
                     for i, img_path in enumerate(paths, 1):
                         try:
@@ -1399,18 +1496,7 @@ def setup_command_handlers(app: Client):
                 total_size = sum(os.path.getsize(p) for p in paths if os.path.exists(p)) / (1024 * 1024)
                 title = info.get("title", "Video")
                 
-                await safe_edit_text(
-                    status_msg,
-                    f"✅ **BadNews Download Complete**\n\n"
-                    f"📝 **Title:** {title[:100]}\n"
-                    f"💾 **Size:** {total_size:.2f} MB\n"
-                    f"🕒 **Completed:** {datetime.now().strftime('%H:%M:%S')}\n\n"
-                    f"📤 Sending video to you...",
-                    disable_web_page_preview=True
-                )
-                
-                await status_msg.delete()
-                await send_videos_to_user(paths, message, user_id, "BadNews Mirror", url, username, client)
+                await send_videos_to_user(paths, message, user_id, "BadNews Mirror", url, username, client, status_msg=status_msg)
                 await log_user_action(user_id, username, url, "success", "bad_news")
                 return
             else:
@@ -1439,18 +1525,7 @@ def setup_command_handlers(app: Client):
                 total_size = sum(os.path.getsize(p) for p in paths if os.path.exists(p)) / (1024 * 1024)
                 title = info.get("title", "Video")
                 
-                await safe_edit_text(
-                    status_msg,
-                    f"✅ **Papalah Download Complete**\n\n"
-                    f"📝 **Title:** {title[:100]}\n"
-                    f"💾 **Size:** {total_size:.2f} MB\n"
-                    f"🕒 **Completed:** {datetime.now().strftime('%H:%M:%S')}\n\n"
-                    f"📤 Sending video to you...",
-                    disable_web_page_preview=True
-                )
-                
-                await status_msg.delete()
-                await send_videos_to_user(paths, message, user_id, "Papalah User", url, username, client)
+                await send_videos_to_user(paths, message, user_id, "Papalah User", url, username, client, status_msg=status_msg)
                 await log_user_action(user_id, username, url, "success", "papalah")
                 return
             else:
@@ -1477,20 +1552,11 @@ def setup_command_handlers(app: Client):
             
             if paths:
                 total_size = sum(os.path.getsize(p) for p in paths if os.path.exists(p)) / (1024 * 1024)
-                await safe_edit_text(
-                    status_msg,
-                    f"✅ **RedGifs Download Complete**\n\n"
-                    f"💾 **Size:** {total_size:.2f} MB\n"
-                    f"🕒 **Completed:** {datetime.now().strftime('%H:%M:%S')}\n\n"
-                    f"📤 Sending media to you...",
-                    disable_web_page_preview=True
-                )
-                await status_msg.delete()
                 # RedGifs usually provides username/title in info
                 author = info.get("userName") if info else "RedGifs User"
                 if not author: author = "RedGifs User"
                 
-                await send_videos_to_user(paths, message, user_id, author, url, username, client)
+                await send_videos_to_user(paths, message, user_id, author, url, username, client, status_msg=status_msg)
                 await log_user_action(user_id, username, url, "success", "redgifs")
                 return
             else:
@@ -1509,13 +1575,15 @@ def setup_command_handlers(app: Client):
         
         # Initial analysis message
         status_msg = await message.reply_text(
-            f"🔍 **Link Detected**\n\n"
-            f"👤 **User:** {clickable_username}\n"
-            f"🔗 **URL:** {formatted_url}\n"
-            f"📥 **Requested by:** {username}\n"
-            f"🕒 **Time:** {datetime.now().strftime('%H:%M:%S')}\n\n"
-            f"⏳ Analyzing content & starting download...",
-            disable_web_page_preview=False
+            f"⚡ **AFTERDARK DOWNLOAD ENGINE**\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"👤 **Creator:** {clickable_username}\n"
+            f"🔗 **Target:** {formatted_url}\n"
+            f"🔄 **Status:** `⠋` Initializing stream extraction...\n\n"
+            f"`▰▱▱▱▱▱▱▱▱▱▱▱` **10%**\n\n"
+            f"⏳ *Preparing real-time media stream pipeline...*\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+            disable_web_page_preview=True
         )
         
         # Check user intent
@@ -1561,24 +1629,8 @@ def setup_command_handlers(app: Client):
                     
                     source_note = f"\n📍 **Source:** {video_source}" if video_source != "X" else ""
                     
-                    await safe_edit_text(
-                        status_msg,
-                        f"✅ **Video Download Complete**\n\n"
-                        f"👤 **X User:** {clickable_username}\n"
-                        f"🔗 **URL:** {formatted_url}\n"
-                        f"🎬 **Videos Found:** {total_videos}\n"
-                        f"💾 **Total Size:** {total_size:.2f} MB\n"
-                        f"📥 **Downloaded by:** {username}\n"
-                        f"🕒 **Completed:** {datetime.now().strftime('%H:%M:%S')}\n"
-                        f"{source_note}\n\n"
-                        f"📤 Sending {total_videos} video(s) to you...",
-                        disable_web_page_preview=False
-                    )
-                    
-                    await status_msg.delete()
-                    
-                    # Send all videos
-                    await send_videos_to_user(video_paths, message, user_id, x_username, url, username, app)
+                    # Send all videos with dynamic live upload progress on status_msg
+                    await send_videos_to_user(video_paths, message, user_id, x_username, url, username, app, status_msg=status_msg)
                     
                     # Send summary message after all videos (if multiple)
                     if total_videos > 1:

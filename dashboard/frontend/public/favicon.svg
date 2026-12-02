@@ -1,15 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="14" fill="#06060e"/>
-  <rect width="64" height="64" rx="14" fill="url(#bg-grad)" opacity="0.3"/>
-  <text x="32" y="44" text-anchor="middle" font-size="36" font-family="system-ui" fill="url(#icon-grad)">◈</text>
   <defs>
-    <linearGradient id="bg-grad" x1="0" y1="0" x2="64" y2="64">
-      <stop offset="0%" stop-color="#a855f7"/>
-      <stop offset="100%" stop-color="#ec4899"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1c1c1e"/>
+      <stop offset="100%" stop-color="#09090b"/>
     </linearGradient>
-    <linearGradient id="icon-grad" x1="0" y1="0" x2="64" y2="64">
-      <stop offset="0%" stop-color="#a855f7"/>
-      <stop offset="100%" stop-color="#ec4899"/>
+    <linearGradient id="rim" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0a84ff" stop-opacity="0.35"/>
     </linearGradient>
   </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#bg)" stroke="url(#rim)" stroke-width="2"/>
+  <path d="M25.5 20.8C25.5 19.3 27.1 18.4 28.4 19.2L45.2 29.9C46.4 30.7 46.4 32.5 45.2 33.3L28.4 44C27.1 44.8 25.5 43.9 25.5 42.4V20.8Z" fill="#f5f5f7"/>
 </svg>

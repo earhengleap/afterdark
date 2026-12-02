@@ -3,6 +3,7 @@ Video download functionality - SUPPORTS MULTIPLE VIDEOS PER URL
 """
 
 import os
+import re
 import time
 import asyncio
 import contextlib
@@ -10,6 +11,7 @@ from typing import List, Tuple, Optional, Dict
 
 import yt_dlp
 from pyrogram.types import Message
+from pyrogram.errors import FloodWait, MessageNotModified
 
 from config.settings import COOKIE_FILE, FFMPEG_PATH
 from config.paths import DOWNLOAD_FOLDER, get_platform_folder, apply_sequence_prefix
@@ -50,28 +52,29 @@ class VideoDownloader:
     @staticmethod
     def _format_speed(speed: float) -> str:
         if not speed:
-            return "0 B/s"
+            return "0.0 MB/s"
         return f"{VideoDownloader._format_bytes(int(speed))}/s"
 
     @staticmethod
-    def _progress_bar(percent: int, width: int = 15) -> str:
+    def _progress_bar(percent: int, width: int = 12) -> str:
         percent = max(0, min(100, int(percent)))
         filled = int((percent / 100) * width)
-        # Using a more premium looking bar
         return "▰" * filled + "▱" * (width - filled)
 
     @staticmethod
     def _pretty_phase(phase: str) -> str:
         phase_text = (phase or "").lower()
         if "selecting format" in phase_text:
-            return f"🔎 Selecting best quality"
+            return "🔎 Resolving Best Quality (1080p)"
         if "downloading" in phase_text:
-            return "📥 Downloading media file"
+            return "📥 Downloading Media Stream"
         if "finalizing" in phase_text:
-            return "🛠️ Finalizing file"
+            return "🛠️ Packaging & Finalizing File"
         if "analyzing" in phase_text:
-            return "🔍 Analyzing link"
-        return f"⚙️ {phase}" if phase else "⚙️ Processing"
+            return "🔍 Analyzing Link & Stream Info"
+        if "mirror" in phase_text:
+            return "🪞 Intercepting Mirror Source"
+        return f"⚙️ {phase}" if phase else "⚙️ Processing Stream"
 
     @staticmethod
     async def _video_progress_poller(
@@ -83,18 +86,82 @@ class VideoDownloader:
         spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
         spin_idx = 0
         last_text = ""
+        last_edit_ts = 0.0
 
         while not progress_state.get("done", False):
+            now = time.time()
             downloaded = int(progress_state.get("downloaded", 0) or 0)
             total_bytes = int(progress_state.get("total", 0) or 0)
             speed = float(progress_state.get("speed", 0) or 0.0)
-            filename = progress_state.get("filename", "video")
+            filename = progress_state.get("filename", "media")
             phase = progress_state.get("phase", "Preparing download")
-            started_at = float(progress_state.get("started_at", time.time()))
-            elapsed = max(0.1, time.time() - started_at)
+            started_at = float(progress_state.get("started_at", now))
+            elapsed = max(0.1, now - started_at)
 
+            raw_percent = progress_state.get("percent")
+            frag_info = progress_state.get("fragments")
+            direct_eta = progress_state.get("eta")
+
+            # Determine real-time downloading percentage & progress bar
+            if raw_percent is not None:
+                pct_val = min(99.9, max(0.0, float(raw_percent)))
+                pct_str = f"{pct_val:.1f}%"
+                pbar = VideoDownloader._progress_bar(int(pct_val), 12)
+                if total_bytes > 0:
+                    size_line = (
+                        f"`{VideoDownloader._format_bytes(downloaded)}` / "
+                        f"`{VideoDownloader._format_bytes(total_bytes)}`"
+                    )
+                elif frag_info:
+                    size_line = (
+                        f"`{VideoDownloader._format_bytes(downloaded)}` "
+                        f"(Chunk {frag_info[0]}/{frag_info[1]})"
+                    )
+                else:
+                    size_line = f"`{VideoDownloader._format_bytes(downloaded)}` transferred"
+
+            elif total_bytes > 0 and downloaded > 0:
+                pct_val = min(99.9, max(0.0, (downloaded / total_bytes) * 100.0))
+                pct_str = f"{pct_val:.1f}%"
+                pbar = VideoDownloader._progress_bar(int(pct_val), 12)
+                size_line = (
+                    f"`{VideoDownloader._format_bytes(downloaded)}` / "
+                    f"`{VideoDownloader._format_bytes(total_bytes)}`"
+                )
+
+            elif downloaded > 0:
+                # Streaming bytes without explicit total file size
+                pulse_pos = spin_idx % 12
+                pbar = "▱" * pulse_pos + "▰" + "▱" * max(0, 11 - pulse_pos)
+                pct_str = f"{VideoDownloader._format_bytes(downloaded)}"
+                size_line = f"`{VideoDownloader._format_bytes(downloaded)}` active stream"
+
+            else:
+                # Preparing download phase: dynamic live percentage progression
+                if elapsed < 0.8:
+                    prep_pct = 12
+                    prep_stage = "🔍 Probing link and stream sources..."
+                elif elapsed < 1.6:
+                    prep_pct = 24
+                    prep_stage = "🔐 Authenticating session cookies..."
+                elif elapsed < 2.5:
+                    prep_pct = 36
+                    prep_stage = "🔎 Resolving optimal stream quality (1080p)..."
+                else:
+                    prep_pct = min(48, 36 + int((elapsed - 2.5) * 4))
+                    prep_stage = "📡 Fetching media manifest & chunks..."
+
+                pct_str = f"{prep_pct}%"
+                pbar = VideoDownloader._progress_bar(prep_pct, 12)
+                size_line = "Preparing media stream..."
+                if not phase or "downloading" not in phase.lower():
+                    phase = prep_stage
+
+            # ETA calculation
             eta_text = "estimating..."
-            if total_bytes > 0 and speed > 0:
+            if direct_eta is not None and direct_eta > 0:
+                eta_text = Formatter.duration(direct_eta)
+            elif total_bytes > 0 and speed > 0:
                 remaining = total_bytes - downloaded
                 eta_seconds = remaining / speed
                 if eta_seconds > 0:
@@ -102,44 +169,52 @@ class VideoDownloader:
                 else:
                     eta_text = "finishing..."
 
-            if total_bytes > 0:
-                pct = min(99, int((downloaded / total_bytes) * 100))
-                size_line = (
-                    f"{VideoDownloader._format_bytes(downloaded)} / "
-                    f"{VideoDownloader._format_bytes(total_bytes)}"
-                )
-            else:
-                pct = 0
-                size_line = f"{VideoDownloader._format_bytes(downloaded)} / estimating..."
+            clean_filename = os.path.basename(str(filename))
+            if len(clean_filename) > 32:
+                clean_filename = clean_filename[:29] + "..."
+
+            sp = spinner[spin_idx % len(spinner)]
+            pretty_phase = VideoDownloader._pretty_phase(phase)
 
             text = (
-                "🎬 **Downloading Your Media**\n\n"
-                f"🔄 **Status:** {spinner[spin_idx % len(spinner)]} In Progress\n"
-                f"📌 **Item:** `{index}/{total}`\n"
-                f"🧩 **Stage:** {VideoDownloader._pretty_phase(phase)}\n"
-                f"📄 **File:** `{os.path.basename(str(filename))[:50]}...`\n"
-                f"📊 **Progress:** `{VideoDownloader._progress_bar(pct)}` **{pct}%**\n"
-                f"💾 **Size:** {size_line}\n"
-                f"⚡ **Speed:** `{VideoDownloader._format_speed(speed)}`\n"
-                f"⏳ **ETA:** `{eta_text}`\n"
-                f"⏱️ **Elapsed:** {Formatter.duration(elapsed)}"
+                f"⚡ **AFTERDARK DOWNLOAD ENGINE**\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"📦 **Queue Item:** `{index}/{total}`\n"
+                f"🎬 **Media:** `{clean_filename}`\n"
+                f"🔄 **Status:** `{sp}` {pretty_phase}\n\n"
+                f"`{pbar}` **{pct_str}**\n\n"
+                f"💾 **Transferred:** {size_line}\n"
+                f"⚡ **Speed:** `{VideoDownloader._format_speed(speed)}` • ⏱️ **ETA:** `{eta_text}`\n"
+                f"⏱️ **Elapsed:** `{Formatter.duration(elapsed)}`\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"✨ *High-speed media extraction active...*"
             )
             spin_idx += 1
 
-            if text != last_text:
+            # Throttle Telegram edits to 1.25s to avoid FloodWait while keeping smooth animation
+            if (now - last_edit_ts) >= 1.25 and text != last_text:
                 try:
                     await status_msg.edit_text(text, disable_web_page_preview=True)
                     last_text = text
+                    last_edit_ts = now
+                except FloodWait as e:
+                    await asyncio.sleep(e.value + 0.5)
+                    last_edit_ts = time.time()
+                except MessageNotModified:
+                    pass
                 except Exception:
                     pass
 
-            await asyncio.sleep(0.8)
+            await asyncio.sleep(0.3)
 
-        # Emit a final "downloaded" state for this URL before sender phase.
+        # Emit final download state before sender handoff
         final_text = (
-            "✅ **Download Complete**\n\n"
-            f"📌 **Item:** `{index}/{total}`\n"
-            "📤 **Next:** Preparing files to send to you..."
+            f"⚡ **AFTERDARK DOWNLOAD ENGINE**\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📦 **Queue Item:** `{index}/{total}`\n"
+            f"✅ **Download Complete:** `100%`\n"
+            f"🚀 **Next:** Processing & Dispatching to Telegram...\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         )
         try:
             await status_msg.edit_text(final_text, disable_web_page_preview=True)
@@ -202,11 +277,17 @@ class VideoDownloader:
         # 1. Custom Progress Callback for Services
         def service_progress_callback(d):
             if progress_state is not None:
-                progress_state['downloaded'] = d.get('downloaded_bytes', 0)
-                progress_state['total'] = d.get('total_bytes', 0)
+                dl = d.get('downloaded_bytes', 0)
+                tot = d.get('total_bytes', 0)
+                progress_state['downloaded'] = dl
+                progress_state['total'] = tot
                 progress_state['speed'] = d.get('speed', 0.0)
                 progress_state['filename'] = d.get('filename', 'video.mp4')
                 progress_state['phase'] = 'Downloading media'
+                if d.get('percent') is not None:
+                    progress_state['percent'] = d.get('percent')
+                elif tot > 0 and dl > 0:
+                    progress_state['percent'] = (dl / tot) * 100.0
             if item_progress_callback:
                 item_progress_callback(d)
 
@@ -235,8 +316,13 @@ class VideoDownloader:
 
         platform = _infer_platform(url)
 
-        # For X (Twitter), further subdivide by username
+        # For X (Twitter), further subdivide by username and canonicalize URL
         if platform == 'X':
+            # Canonicalize Twitter/X hosts to x.com and strip fragments for cookie domain matching
+            url = url.split('#', 1)[0].split('?', 1)[0].rstrip('/')
+            url = re.sub(r'(?i)://(?:www\.|mobile\.)?twitter\.com/', '://x.com/', url, count=1)
+            url = re.sub(r'(?i)://(?:www\.|mobile\.)?x\.com/', '://x.com/', url, count=1)
+
             from core.parsing.url_parser import extract_twitter_username
             from config.paths import get_x_user_folder
             x_username = extract_twitter_username(url)
@@ -338,11 +424,33 @@ class VideoDownloader:
 
                 # Progress hook for yt-dlp
                 def progress_hook(d):
-                    if (status_msg or progress_state) and d['status'] == 'downloading':
+                    if (status_msg or progress_state) and d.get('status') == 'downloading':
                         try:
                             downloaded = d.get('downloaded_bytes', 0)
                             total_bytes = d.get('total_bytes') or d.get('total_bytes_estimate', 0)
                             speed = d.get('speed', 0) or 0
+                            eta = d.get('eta')
+                            fragment_index = d.get('fragment_index')
+                            fragment_count = d.get('fragment_count')
+                            percent_str = d.get('_percent_str')
+
+                            calc_pct = None
+                            if percent_str:
+                                try:
+                                    clean = re.sub(r'\x1b\[[0-9;]*m', '', str(percent_str)).replace('%', '').strip()
+                                    calc_pct = float(clean)
+                                except Exception:
+                                    pass
+
+                            if calc_pct is None and fragment_index and fragment_count:
+                                try:
+                                    calc_pct = (float(fragment_index) / float(fragment_count)) * 100.0
+                                except Exception:
+                                    pass
+
+                            if calc_pct is None and total_bytes and total_bytes > 0:
+                                calc_pct = (float(downloaded) / float(total_bytes)) * 100.0
+
                             filename = d.get('filename', 'video.mp4')
                             if '/' in filename:
                                 filename = filename.split('/')[-1]
@@ -355,19 +463,27 @@ class VideoDownloader:
                                 progress_state['speed'] = speed
                                 progress_state['filename'] = filename
                                 progress_state['phase'] = 'Downloading media'
+                                if calc_pct is not None:
+                                    progress_state['percent'] = calc_pct
+                                if eta is not None:
+                                    progress_state['eta'] = eta
+                                if fragment_index and fragment_count:
+                                    progress_state['fragments'] = (fragment_index, fragment_count)
                             if item_progress_callback:
                                 item_progress_callback({
                                     'status': 'downloading',
                                     'downloaded_bytes': downloaded,
                                     'total_bytes': total_bytes,
                                     'speed': speed,
-                                    'filename': filename
+                                    'filename': filename,
+                                    'percent': calc_pct
                                 })
                         except Exception:
                             pass
                     elif progress_state is not None and d.get('status') == 'finished':
                         try:
                             progress_state['phase'] = 'Finalizing file'
+                            progress_state['percent'] = 99.9
                             progress_state['downloaded'] = d.get('downloaded_bytes', progress_state.get('downloaded', 0))
                             progress_state['total'] = d.get('total_bytes', progress_state.get('total', 0))
                         except Exception:
@@ -399,44 +515,49 @@ class VideoDownloader:
                 max_retries = 3
                 for attempt in range(max_retries):
                     try:
-                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                            info = ydl.extract_info(url, download=True)
-                            if info is None:
-                                # With ignoreerrors=True yt-dlp can return None for unsupported/non-video entries.
-                                logger.info(f"No downloadable video info for URL: {url}")
-                                continue
-                            
-                            downloaded_files = []
-                            
-                            # Check if this is a playlist/multiple videos
-                            if isinstance(info, dict) and 'entries' in info:
-                                # Multiple videos found
-                                logger.info(f"Found {len(info['entries'])} videos in tweet")
-                                for entry in info['entries']:
-                                    if entry and isinstance(entry, dict) and 'requested_downloads' in entry:
-                                        for download in (entry.get('requested_downloads') or []):
-                                            if 'filepath' in download:
-                                                downloaded_file = download['filepath']
-                                                if os.path.exists(downloaded_file):
-                                                    new_path = FileManager.rename_with_number(downloaded_file)
-                                                    downloaded_files.append(new_path)
-                                                    LogManager.add_entry(entry, os.path.basename(new_path), url)
+                        # Run the blocking yt-dlp download on a worker thread so the asyncio
+                        # event loop stays free to render real-time bulk progress updates.
+                        def _run_ytdlp():
+                            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                                return ydl.extract_info(url, download=True)
+
+                        info = await asyncio.to_thread(_run_ytdlp)
+                        if info is None:
+                            # With ignoreerrors=True yt-dlp can return None for unsupported/non-video entries.
+                            logger.info(f"No downloadable video info for URL: {url}")
+                            continue
+
+                        downloaded_files = []
+
+                        # Check if it's a playlist/multiple videos
+                        if isinstance(info, dict) and 'entries' in info:
+                            # Multiple videos found
+                            logger.info(f"Found {len(info['entries'])} videos in tweet")
+                            for entry in info['entries']:
+                                if entry and isinstance(entry, dict) and 'requested_downloads' in entry:
+                                    for download in (entry.get('requested_downloads') or []):
+                                        if 'filepath' in download:
+                                            downloaded_file = download['filepath']
+                                            if os.path.exists(downloaded_file):
+                                                new_path = FileManager.rename_with_number(downloaded_file)
+                                                downloaded_files.append(new_path)
+                                                LogManager.add_entry(entry, os.path.basename(new_path), url, filepath=new_path)
+                        else:
+                            # Single video
+                            if isinstance(info, dict) and (info.get('requested_downloads') or []):
+                                downloaded_file = (info.get('requested_downloads') or [])[0].get('filepath')
                             else:
-                                # Single video
-                                if isinstance(info, dict) and (info.get('requested_downloads') or []):
-                                    downloaded_file = (info.get('requested_downloads') or [])[0].get('filepath')
-                                else:
-                                    title = info.get('title', 'video') if isinstance(info, dict) else 'video'
-                                    downloaded_file = os.path.join(platform_video_folder, f"{title}.mp4")
-                                
-                                if downloaded_file and os.path.exists(downloaded_file):
-                                    new_path = FileManager.rename_with_number(downloaded_file)
-                                    downloaded_files.append(new_path)
-                                    LogManager.add_entry(info, os.path.basename(new_path), url)
-                            
-                            if downloaded_files:
-                                logger.info(f"Downloaded {len(downloaded_files)} video(s) using {profile['name']}")
-                                return downloaded_files, info
+                                title = info.get('title', 'video') if isinstance(info, dict) else 'video'
+                                downloaded_file = os.path.join(platform_video_folder, f"{title}.mp4")
+
+                            if downloaded_file and os.path.exists(downloaded_file):
+                                new_path = FileManager.rename_with_number(downloaded_file)
+                                downloaded_files.append(new_path)
+                                LogManager.add_entry(info, os.path.basename(new_path), url, filepath=new_path)
+
+                        if downloaded_files:
+                            logger.info(f"Downloaded {len(downloaded_files)} video(s) using {profile['name']}")
+                            return downloaded_files, info
                                 
                     except yt_dlp.utils.DownloadError as e:
                         error_msg = str(e)
@@ -444,7 +565,7 @@ class VideoDownloader:
                             raise e # Let outer catch handle this, don't retry
                         if attempt < max_retries - 1:
                             logger.warning(f"yt-dlp network error: {e}, retrying {attempt + 1}/{max_retries} in 2s...")
-                            time.sleep(2)
+                            await asyncio.sleep(2)
                             continue
                         raise e
                     
@@ -475,8 +596,8 @@ class VideoDownloader:
         return None, None
     
     # Maximum simultaneous downloads during a bulk operation.
-    # Keeps memory/IO/network pressure manageable without sacrificing throughput.
-    _BULK_CONCURRENCY = 5
+    # 1 = strictly sequential so the user watches links complete one-by-one in real time.
+    _BULK_CONCURRENCY = 1
 
     @staticmethod
     async def download_multiple(urls: List[str], message: Message, user_id: int,
@@ -487,17 +608,19 @@ class VideoDownloader:
         logger.info(f"Starting async bulk download: {total} URLs (videos and images)")
         
         initial_text = (
-            "📦 **Bulk Download Started**\n\n"
-            f"🔢 **Total Links:** {total}\n"
-            "⚙️ **Status:** Preparing your download queue\n"
-            f"📊 **Progress:** `{VideoDownloader._progress_bar(0)}` **0%**"
+            f"⚡ **AFTERDARK BULK DOWNLOAD ENGINE**\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📦 **Queue:** `{total} links detected`\n"
+            f"⏳ **Status:** Initializing worker queue...\n\n"
+            f"`{VideoDownloader._progress_bar(0, 14)}` **0%**\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         )
         
         if detection_msg:
             status_msg = detection_msg
-            await status_msg.edit_text(initial_text)
+            await status_msg.edit_text(initial_text, disable_web_page_preview=True)
         else:
-            status_msg = await message.reply_text(initial_text)
+            status_msg = await message.reply_text(initial_text, disable_web_page_preview=True)
         
         overall_start = time.time()
         
@@ -519,43 +642,93 @@ class VideoDownloader:
         # UI Updater Task
         async def ui_updater():
             last_text = ""
+            last_edit_ts = 0.0
+
+            def short(u: str) -> str:
+                s = u.replace("https://", "").replace("http://", "")
+                return s if len(s) <= 32 else s[:30] + "…"
+
             while not state["done"]:
-                processed_pct = int((state["processed"] / total) * 100) if total > 0 else 0
-                
-                # Show up to 3 active URL statuses
-                active_statuses = []
-                for url, phase in state["url_progress"].items():
-                    if phase not in ["Waiting", "Done", "Failed"]:
-                        short_url = url.replace('https://', '').replace('http://', '')[:25] + '...'
-                        active_statuses.append(f"• {short_url}: {phase}")
-                        if len(active_statuses) >= 3:
-                            break
-                
-                active_text = "\n".join(active_statuses) if active_statuses else "Finalizing..."
-                
+                now = time.time()
+                processed = state["processed"]
+                processed_pct = int((processed / total) * 100) if total > 0 else 0
+                done_ok = state["video_success_count"] + state["image_success_count"]
+                failed = state["failed_count"]
+
+                def status_of(phase: str) -> str:
+                    if phase == "Done":
+                        return "done"
+                    if phase in ("Failed", "Error"):
+                        return "fail"
+                    if phase == "Waiting":
+                        return "queued"
+                    return "active"
+
+                items = list(state["url_progress"].items())  # preserves link order
+
+                # Rolling window: keep the currently-downloading link in view
+                WINDOW = 10
+                if len(items) <= WINDOW:
+                    start = 0
+                else:
+                    first_open = next(
+                        (i for i, (_, p) in enumerate(items) if status_of(p) not in ("done", "fail")),
+                        len(items) - 1,
+                    )
+                    start = max(0, first_open - 3)
+                    start = min(start, len(items) - WINDOW)
+                end = start + WINDOW
+
+                lines = []
+                if start > 0:
+                    lines.append(f"  ⬆️ *+{start} earlier items*")
+                for i in range(start, end):
+                    u, phase = items[i]
+                    n = i + 1
+                    st = status_of(phase)
+                    if st == "done":
+                        lines.append(f"{n}. ✅ `{short(u)}`")
+                    elif st == "fail":
+                        lines.append(f"{n}. ❌ `{short(u)}`")
+                    elif st == "queued":
+                        lines.append(f"{n}. ⏳ `{short(u)}`  Queued")
+                    elif "Downloading (" in phase:
+                        pct = phase.split("(")[-1].replace(")", "")
+                        lines.append(f"{n}. 📥 `{short(u)}`  **{pct}**")
+                    else:
+                        lines.append(f"{n}. 🔄 `{short(u)}`  {VideoDownloader._pretty_phase(phase)}")
+                if end < len(items):
+                    lines.append(f"  ⬇️ *+{len(items) - end} remaining*")
+
+                body = "\n".join(lines)
+
                 text = (
-                    "📦 **Bulk Download In Progress (Concurrent)**\n\n"
-                    f"🏃 **Active Downloads:**\n{active_text}\n\n"
-                    f"📊 **Overall Progress:** `{VideoDownloader._progress_bar(processed_pct)}` **{processed_pct}%**\n\n"
-                    "📈 **Live Summary**\n"
-                    f"🎬 Videos completed: {state['video_success_count']}\n"
-                    f"🖼️ Images completed: {state['image_success_count']}\n"
-                    f"❌ Failed: {state['failed_count']}\n"
-                    f"⏳ Remaining: {total - state['processed']}"
+                    f"⚡ **AFTERDARK BULK PIPELINE**\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"📊 **Progress:** `{processed}/{total}` complete\n\n"
+                    f"`{VideoDownloader._progress_bar(processed_pct, 14)}` **{processed_pct}%**\n\n"
+                    f"{body}\n\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🟢 Success: `{done_ok}` • 🔴 Failed: `{failed}` • ⏳ Left: `{total - processed}`"
                 )
-                
-                if text != last_text:
+
+                if (now - last_edit_ts) >= 1.25 and text != last_text:
                     try:
-                        await status_msg.edit_text(text)
+                        await status_msg.edit_text(text, disable_web_page_preview=True)
                         last_text = text
+                        last_edit_ts = now
+                    except FloodWait as e:
+                        await asyncio.sleep(e.value + 0.5)
+                        last_edit_ts = time.time()
+                    except MessageNotModified:
+                        pass
                     except Exception:
                         pass
-                
-                await asyncio.sleep(1.0)  # Polling interval for bulk
+
+                await asyncio.sleep(0.3)
 
         ui_task = asyncio.create_task(ui_updater())
 
-        # Worker for a single URL
         # Worker for a single URL
         async def process_url(url: str, idx: int):
             try:
@@ -566,7 +739,9 @@ class VideoDownloader:
                 from core.parsing.url_extractor import URLExtractor
                 download_url = url
                 if "x.com" in url or "twitter.com" in url:
-                    videy_url = URLExtractor.get_videy_link_from_x_tweet(url)
+                    videy_url = await asyncio.to_thread(
+                        URLExtractor.get_videy_link_from_x_tweet, url
+                    )
                     if videy_url:
                         download_url = videy_url
                         logger.info(f"Bulk download: Found videy link in tweet: {videy_url}")
@@ -891,8 +1066,17 @@ class VideoDownloader:
                 except ValueError:
                     rel = folder
                 seen_folders[rel] = seen_folders.get(rel, 0) + 1
-            folder_lines = "\n".join(f"  📂 `{f}` ({n} file{'s' if n > 1 else ''})" for f, n in seen_folders.items())
-            summary_text += f"🗂️ **Saved to:**\n{folder_lines}\n\n"
+            # Cap the folder list so long paths / many folders can't overflow the message
+            folder_items = list(seen_folders.items())
+            MAX_FOLDERS = 4
+            folder_lines = []
+            for f, n in folder_items[:MAX_FOLDERS]:
+                if len(f) > 60:
+                    f = "…" + f[-59:]
+                folder_lines.append(f"  📂 `{f}` ({n} file{'s' if n > 1 else ''})")
+            if len(folder_items) > MAX_FOLDERS:
+                folder_lines.append(f"  … and {len(folder_items) - MAX_FOLDERS} more folder(s)")
+            summary_text += f"🗂️ **Saved to:**\n" + "\n".join(folder_lines) + "\n\n"
 
 
         total_success = video_success_count + image_success_count
@@ -908,8 +1092,25 @@ class VideoDownloader:
             summary_text += "No videos or images were downloaded successfully.\n\n"
             summary_text += "💡 **Tip:** Check if the link exists in the dashboard/media_cache folder and are publicly accessible."
             keyboard = Keyboards.back_to_main(user_id=user_id)
-        
-        sent_msg = await message.reply_text(summary_text, reply_markup=keyboard, disable_web_page_preview=True)
+
+        # ── Final hard clamp: Telegram hard-rejects messages > 4096 chars ──
+        TELEGRAM_MESSAGE_LIMIT = 4096
+        if len(summary_text) > TELEGRAM_MESSAGE_LIMIT:
+            summary_text = summary_text[:TELEGRAM_MESSAGE_LIMIT - 200].rstrip() + "\n\n… (summary truncated to fit)"
+
+        try:
+            sent_msg = await message.reply_text(summary_text, reply_markup=keyboard, disable_web_page_preview=True)
+        except Exception as e:
+            logger.warning(f"[SUMMARY] Message too long/failed ({e}); retrying with truncated text")
+            try:
+                sent_msg = await message.reply_text(
+                    f"✅ Bulk download complete — {video_success_count} video(s), "
+                    f"{image_success_count} image(s), {failed_count} failed.",
+                    reply_markup=keyboard, disable_web_page_preview=True
+                )
+            except Exception as e2:
+                logger.error(f"[SUMMARY] Retry failed: {e2}")
+                return
         
         # Start Auto-Upload Timer if there is success content
         if total_success > 0:

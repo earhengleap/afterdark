@@ -2,7 +2,7 @@ import { useEffect, useCallback, useRef } from 'react'
 import { api } from '@/api/client'
 import useStore from '@/store/useStore'
 
-const PAGE_SIZE = 100
+const PAGE_SIZE = 24
 
 export function useMedia() {
   const {
@@ -11,25 +11,33 @@ export function useMedia() {
     hasMore,
     filter,
     sort,
+    randomSeed,
     search,
+    likedOnly,
     totalCount,
     health,
+    liveVersion,
     setItems,
     appendItems,
+    mergeFreshTopItems,
     setLoading,
+    setEngagementTotals,
+    setMediaStats,
     addToast,
   } = useStore()
 
   const abortRef = useRef(null)
   const autoSyncedRef = useRef(false) // ensure we only auto-sync once per session
   const prevServerTotalRef = useRef(null) // track last known server total for auto-refresh
+  const prevLiveVersionRef = useRef(liveVersion)
 
   const fetchItems = useCallback(
-    async (offset = 0, replace = true) => {
-      if (abortRef.current) abortRef.current.abort()
-      abortRef.current = new AbortController()
-
-      setLoading(true)
+    async (offset = 0, replace = true, silent = false) => {
+      if (!silent) {
+        if (abortRef.current) abortRef.current.abort()
+        abortRef.current = new AbortController()
+        setLoading(true)
+      }
       try {
         const data = await api.getMedia({
           limit: PAGE_SIZE,
@@ -37,17 +45,22 @@ export function useMedia() {
           filter,
           sort,
           search,
-          signal: abortRef.current.signal,
+          likedOnly,
+          seed: sort === 'random' ? randomSeed : null,
+          signal: silent ? undefined : abortRef.current?.signal,
         })
         const list = Array.isArray(data) ? data : (data.items || [])
         const total = data.total ?? data.total_count ?? list.length
+        if (data.engagement_totals) setEngagementTotals(data.engagement_totals)
+        if (data.stats) setMediaStats(data.stats)
 
-        if (replace) {
+        if (silent && offset === 0 && sort === 'newest') {
+          mergeFreshTopItems(list, total)
+        } else if (replace) {
           setItems(list, total) // also sets totalCount + hasMore
 
-          // Auto-sync: if the index came back empty on first load, trigger a sync
-          // so the backend fetches from Telegram and the gallery populates itself.
-          if (list.length === 0 && !autoSyncedRef.current) {
+          // Auto-sync: only if the entire unfiltered gallery index came back empty on first load
+          if (list.length === 0 && !likedOnly && !search && filter === 'all' && !autoSyncedRef.current) {
             autoSyncedRef.current = true
             addToast('Gallery is empty — syncing from Telegram…', 'info')
             api.sync().then((result) => {
@@ -66,14 +79,18 @@ export function useMedia() {
           appendItems(list)
         }
       } catch (err) {
-        if (err.name !== 'AbortError') {
-          addToast('Failed to load media. Is the backend running?', 'error')
+        if (err.name !== 'AbortError' && err.name !== 'CanceledError' && err.code !== 'ERR_CANCELED') {
+          if (!silent) {
+            addToast('Failed to load media. Is the backend running?', 'error')
+          }
         }
       } finally {
-        setLoading(false)
+        if (!silent) {
+          setLoading(false)
+        }
       }
     },
-    [filter, sort, search, setItems, appendItems, setLoading, addToast]
+    [filter, sort, randomSeed, search, likedOnly, setItems, appendItems, mergeFreshTopItems, setLoading, setEngagementTotals, setMediaStats, addToast]
   )
 
   // Fetch on mount and whenever filters/sort/search change
@@ -83,7 +100,7 @@ export function useMedia() {
     return () => {
       if (abortRef.current) abortRef.current.abort()
     }
-  }, [filter, sort, search]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [filter, sort, randomSeed, search, likedOnly]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const loadMore = useCallback(() => {
     if (!loading && hasMore) {
@@ -106,14 +123,23 @@ export function useMedia() {
       return
     }
 
-    // If the server now has more items than before refresh
+    // If the server now has more items than before, merge new top items silently with zero flicker
     if (serverTotal > prevServerTotalRef.current) {
       prevServerTotalRef.current = serverTotal
-      fetchItems(0, true)
+      fetchItems(0, true, true)
     } else {
       prevServerTotalRef.current = serverTotal
     }
   }, [health]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Instant SSE live push: silently merge newest Telegram group items at 0ms without spinner/scroll jump
+  useEffect(() => {
+    if (liveVersion === prevLiveVersionRef.current) return
+    prevLiveVersionRef.current = liveVersion
+    if (sort !== 'random') {
+      fetchItems(0, true, true)
+    }
+  }, [liveVersion, sort, fetchItems])
 
   return { items, totalCount, loading, hasMore, loadMore, refresh }
 }

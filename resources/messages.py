@@ -29,34 +29,33 @@ class Messages:
     
     @staticmethod
     def welcome(user_name, user_id=None):
-        """Welcome message for /start command"""
-
+        """Premium welcome message for /start command"""
         theme = theme_manager.get_theme(user_id)
         welcome_text = get_text(user_id, 'welcome_title', 'Welcome')
-        bot_name = get_text(user_id, 'bot_name', 'AfterDark Vault')
-        description = get_text(user_id, 'welcome_description', 'Your premium companion for downloading and managing media across X (Twitter), RedGifs, Videy, and more!')
-        quick_actions = get_text(user_id, 'quick_actions', 'Quick Actions:')
-        download_video = get_text(user_id, 'download_video', 'Download Media')
-        download_images = get_text(user_id, 'download_images', 'Download Images')
-        bulk_upload = get_text(user_id, 'bulk_upload', 'Bulk Upload')
-        statistics = get_text(user_id, 'statistics', 'Statistics')
-        
-        return f"""👋 **{welcome_text} {user_name}!**
+        bot_name = get_text(user_id, 'bot_name', 'AfterDark')
+        bot_logo = theme.get('logo', '⚡')
 
-{theme.get('logo', '🎬')} **{bot_name}**
+        return f"""╔═══════════════════════════╗
+   {bot_logo} **{bot_name.upper()}**
+╚═══════════════════════════╝
 
-{description}
+👋 **{welcome_text}, {user_name}!**
+Your high-speed media downloader & streaming platform.
 
-**{quick_actions}**
-• Click **{theme.get('download', '📥')} {download_video}** or **🖼️ {download_images}**
-• Use **{theme.get('upload', '📤')} {bulk_upload}** to organize and sync media batches
-• View your **{theme.get('stats', '📊')} {statistics}** to review download history
-• Need help? Check the **❓ Help** section
+⚡ **SUPPORTED NETWORKS**
+• **𝕏 (Twitter):** Single & multi-clip tweets, HQ photo sets
+• **🔞 Adult Media:** RedGifs, 91Porn, BadNews, Papalah
+• **👽 Reddit:** Video, audio, GIFs & full photo carousels
+• **🔗 Videy:** Instant cDNA streaming & backup links
 
-Simply drop any supported media URL here and I'll handle the rest! ✨
+🚀 **QUICK START**
+Just **paste or forward any media link** directly in this chat!
+• **Bulk Mode:** Send multiple links at once (space or line separated)
+• **Mini App:** Tap the button below to browse your saved media gallery
 
-━━━━━━━━━━━━━━━━━━━━
-*Powered by AfterDark • Fast & Reliable*"""
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+🟢 **System Status:** `Online • Ready for downloads`
+💎 *AfterDark Engine • Fast & High Fidelity*"""
     
     @staticmethod
     def help_text(user_id=None):

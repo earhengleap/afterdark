@@ -11,39 +11,57 @@ class Keyboards:
     """Dynamic keyboard layouts for the bot"""
     
     @staticmethod
-    def main_menu(user_id=None):
-        """Main menu keyboard with primary actions"""
+    def main_menu(user_id=None, web_app_url: str = None):
+        """Main menu keyboard with primary actions and optional Mini App link"""
         from resources.languages import get_text
+        from pyrogram.types import WebAppInfo
         theme = theme_manager.get_theme(user_id)
         
-        return InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton(f"{theme.get('download', '📥')} {get_text(user_id, 'download_video', 'Download Video')}", callback_data="download"),
-                InlineKeyboardButton(f"🖼️ {get_text(user_id, 'download_images', 'Download Images')}", callback_data="download_images")
-            ],
-            [
-                InlineKeyboardButton(f"📦 {get_text(user_id, 'bulk_videos', 'Bulk Videos')}", callback_data="bulk_upload"),
-                InlineKeyboardButton(f"📦 {get_text(user_id, 'bulk_images', 'Bulk Images')}", callback_data="bulk_upload_images")
-            ],
-            [
-                InlineKeyboardButton(f"🔍 {get_text(user_id, 'detect', 'Detect')}", callback_data="bulk_content"),
-                InlineKeyboardButton(f"📥 {get_text(user_id, 'share', 'Share')}", callback_data="get_share_link")
-            ],
-            [
-                InlineKeyboardButton(f"📦 {get_text(user_id, 'bulk_queue', 'Bulk Queue')}", callback_data="bulk_queue")
-            ],
-            [
-                InlineKeyboardButton(f"{theme.get('stats', '📊')} {get_text(user_id, 'history', 'History')}", callback_data="history:1"),
-                InlineKeyboardButton(f"{theme.get('stats', '📊')} {get_text(user_id, 'stats', 'Stats')}", callback_data="stats")
-            ],
-            [
-                InlineKeyboardButton(f"🔗 {get_text(user_id, 'videy_links', 'Videy Links')}", callback_data="videy_links")
-            ],
-            [
-                InlineKeyboardButton(f"{theme.get('settings', '⚙️')} {get_text(user_id, 'settings', 'Settings')}", callback_data="settings"),
-                InlineKeyboardButton(f"❓ {get_text(user_id, 'help', 'Help')}", callback_data="help")
-            ]
+        buttons = []
+        
+        # 1. Top featured row: Mini App Dashboard (always available)
+        if web_app_url and str(web_app_url).strip().startswith("https://"):
+            clean_url = web_app_url.rstrip("/") + "/"
+            buttons.append([
+                InlineKeyboardButton(
+                    "🚀 Open AfterDark (Mini App)",
+                    web_app=WebAppInfo(url=clean_url)
+                )
+            ])
+        else:
+            buttons.append([
+                InlineKeyboardButton(
+                    "🚀 Open AfterDark (Mini App)",
+                    callback_data="open_gallery"
+                )
+            ])
+            
+        # 2. Primary Media Actions
+        buttons.append([
+            InlineKeyboardButton(f"{theme.get('download', '📥')} {get_text(user_id, 'download_video', 'Download Media')}", callback_data="download"),
+            InlineKeyboardButton(f"🖼️ {get_text(user_id, 'download_images', 'Download Images')}", callback_data="download_images")
         ])
+        
+        # 3. Bulk & Discovery
+        buttons.append([
+            InlineKeyboardButton(f"📦 {get_text(user_id, 'bulk_queue', 'Bulk Queue')}", callback_data="bulk_queue"),
+            InlineKeyboardButton(f"🔍 {get_text(user_id, 'detect', 'Auto Detect')}", callback_data="bulk_content")
+        ])
+        
+        # 4. History, Stats & CDN
+        buttons.append([
+            InlineKeyboardButton(f"{theme.get('stats', '📊')} {get_text(user_id, 'history', 'History')}", callback_data="history:1"),
+            InlineKeyboardButton(f"📈 {get_text(user_id, 'stats', 'Stats')}", callback_data="stats"),
+            InlineKeyboardButton(f"🔗 {get_text(user_id, 'videy_links', 'Videy Links')}", callback_data="videy_links")
+        ])
+        
+        # 5. Settings & Help
+        buttons.append([
+            InlineKeyboardButton(f"{theme.get('settings', '⚙️')} {get_text(user_id, 'settings', 'Settings')}", callback_data="settings"),
+            InlineKeyboardButton(f"❓ {get_text(user_id, 'help', 'Help Guide')}", callback_data="help")
+        ])
+        
+        return InlineKeyboardMarkup(buttons)
     
     @staticmethod
     def back_to_main(user_id=None):

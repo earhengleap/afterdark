@@ -153,15 +153,20 @@ class ImageDownloader:
     async def _run_gallery_dl(url: str, download_folder: str, existing_files: set, status_callback=None, index=1, total=1) -> Optional[List[str]]:
         """Run gallery-dl with real-time progress parsing."""
         try:
+            has_cookies = os.path.exists(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 0
+            twitter_extractor_cfg = {
+                "videos": False,
+                "retweets": True,
+                "quoted": True
+            }
+            # Only force syndication fallback if no authentication cookies are provided
+            if not has_cookies:
+                twitter_extractor_cfg["syndication"] = True
+                twitter_extractor_cfg["api"] = "syndication"
+
             config_content = {
                 "extractor": {
-                    "twitter": {
-                        "syndication": True,
-                        "api": "syndication",
-                        "videos": False,
-                        "retweets": True,
-                        "quoted": True
-                    }
+                    "twitter": twitter_extractor_cfg
                 },
                 "downloader": {
                     "retries": 5,

@@ -44,6 +44,20 @@ class LogManager:
             json.dump(log_data, f, indent=2, ensure_ascii=False)
 
     @staticmethod
+    def _resolve_filepath(filename: str, filepath: Optional[str] = None) -> Optional[str]:
+        """Resolve an existing file path from explicit path, root folder, or subfolders."""
+        if filepath and os.path.exists(filepath):
+            return filepath
+        root_candidate = os.path.join(DOWNLOAD_FOLDER, filename)
+        if os.path.exists(root_candidate):
+            return root_candidate
+        if os.path.exists(DOWNLOAD_FOLDER):
+            for dirpath, _, filenames in os.walk(DOWNLOAD_FOLDER):
+                if filename in filenames:
+                    return os.path.join(dirpath, filename)
+        return None
+
+    @staticmethod
     def sync_with_folder(log_data: Optional[List[Dict]] = None) -> List[Dict]:
         """
         Sync log entries - UPDATED: Never removes entries, only updates metadata
@@ -58,9 +72,9 @@ class LogManager:
         updates_made = False
         for entry in log_data:
             filename = entry.get('filename', '')
-            filepath = os.path.join(DOWNLOAD_FOLDER, filename)
+            filepath = LogManager._resolve_filepath(filename, entry.get('filepath'))
             
-            if os.path.exists(filepath):
+            if filepath and os.path.exists(filepath):
                 try:
                     current_size = os.path.getsize(filepath)
                     if entry.get('filesize') != current_size:
@@ -75,13 +89,13 @@ class LogManager:
         return log_data
 
     @staticmethod
-    def add_entry(video_info: Dict, filename: str, url: str) -> None:
+    def add_entry(video_info: Dict, filename: str, url: str, filepath: Optional[str] = None) -> None:
         """Add download entry to log - WITH PROPER SEQUENTIAL NUMBERING"""
         log = LogManager.load()  # Don't sync here
-        filepath = os.path.join(DOWNLOAD_FOLDER, filename)
+        resolved_path = LogManager._resolve_filepath(filename, filepath)
 
-        if not os.path.exists(filepath):
-            logger.warning(f"File not found, not adding to log: {filepath}")
+        if not resolved_path:
+            logger.warning(f"File not found, not adding to log: {filepath or os.path.join(DOWNLOAD_FOLDER, filename)}")
             return
 
         # Check for duplicates
@@ -93,7 +107,7 @@ class LogManager:
         next_number = LogManager._get_next_log_number(log)
 
         try:
-            actual_filesize = os.path.getsize(filepath)
+            actual_filesize = os.path.getsize(resolved_path)
         except Exception as e:
             logger.warning(f"Error getting file size: {e}")
             actual_filesize = 0
@@ -103,6 +117,7 @@ class LogManager:
         log_entry = {
             'number': next_number,  # Use sequential log number
             'filename': filename,
+            'filepath': resolved_path,
             'url': url,
             'title': video_info.get('title', 'Unknown'),
             'uploader': video_info.get('uploader', 'Unknown'),

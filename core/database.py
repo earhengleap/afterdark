@@ -4,6 +4,7 @@ SQLite database manager for download history
 
 import sqlite3
 import os
+import time
 from contextlib import contextmanager
 from datetime import datetime
 from typing import List, Dict, Optional, Tuple
@@ -17,6 +18,7 @@ class HistoryDB:
 
     def __init__(self, db_path: str = 'data/history.db'):
         self.db_path = db_path
+        self._totals_cache: Optional[Tuple[float, Dict[str, int]]] = None
         self._ensure_data_directory()
         self.init_database()
 
@@ -39,6 +41,8 @@ class HistoryDB:
         """
         conn = sqlite3.connect(self.db_path, check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA busy_timeout=5000")  # Wait up to 5 s on lock
         try:
             yield conn
@@ -118,6 +122,45 @@ class HistoryDB:
                 cursor.execute('''
                     CREATE INDEX IF NOT EXISTS idx_history_url
                     ON download_history(user_id, url, timestamp DESC)
+                ''')
+
+                # Real media engagement tables (views, likes, comments)
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS media_views (
+                        message_id INTEGER PRIMARY KEY,
+                        views INTEGER NOT NULL DEFAULT 0,
+                        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                    )
+                ''')
+
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS media_likes (
+                        message_id INTEGER NOT NULL,
+                        visitor_id TEXT NOT NULL,
+                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (message_id, visitor_id)
+                    )
+                ''')
+
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS media_comments (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        message_id INTEGER NOT NULL,
+                        visitor_id TEXT NOT NULL,
+                        author_name TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                    )
+                ''')
+
+                cursor.execute('''
+                    CREATE INDEX IF NOT EXISTS idx_media_likes_msg
+                    ON media_likes(message_id)
+                ''')
+
+                cursor.execute('''
+                    CREATE INDEX IF NOT EXISTS idx_media_comments_msg
+                    ON media_comments(message_id, created_at DESC)
                 ''')
 
             logger.info("Database initialized successfully")
@@ -432,6 +475,237 @@ class HistoryDB:
         except Exception as e:
             logger.error(f"Failed to clear history: {e}")
             return False
+
+    # ==================== REAL MEDIA ENGAGEMENT (VIEWS, LIKES, COMMENTS) ====================
+
+    def increment_media_view(self, message_id: int) -> int:
+        """Increment real view count for a media item and return updated views."""
+        try:
+            with self._get_conn() as conn:
+                conn.execute(
+                    '''
+                    INSERT INTO media_views (message_id, views, updated_at)
+                    VALUES (?, 1, CURRENT_TIMESTAMP)
+                    ON CONFLICT(message_id) DO UPDATE SET
+                        views = views + 1,
+                        updated_at = CURRENT_TIMESTAMP
+                    ''',
+                    (int(message_id),),
+                )
+                row = conn.execute(
+                    "SELECT views FROM media_views WHERE message_id = ?",
+                    (int(message_id),),
+                ).fetchone()
+                return int(row[0]) if row else 1
+        except Exception as e:
+            logger.error(f"Failed to increment media view for {message_id}: {e}")
+            return 0
+
+    def toggle_media_like(self, message_id: int, visitor_id: str) -> Dict[str, object]:
+        """Toggle like for a visitor on a media item and return updated count + state."""
+        vid = (visitor_id or "anonymous").strip()[:128]
+        mid = int(message_id)
+        try:
+            with self._get_conn() as conn:
+                existing = conn.execute(
+                    "SELECT 1 FROM media_likes WHERE message_id = ? AND visitor_id = ?",
+                    (mid, vid),
+                ).fetchone()
+                if existing:
+                    conn.execute(
+                        "DELETE FROM media_likes WHERE message_id = ? AND visitor_id = ?",
+                        (mid, vid),
+                    )
+                    liked = False
+                else:
+                    conn.execute(
+                        "INSERT INTO media_likes (message_id, visitor_id) VALUES (?, ?)",
+                        (mid, vid),
+                    )
+                    liked = True
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM media_likes WHERE message_id = ?",
+                    (mid,),
+                ).fetchone()
+                likes = int(row[0]) if row else 0
+                return {"message_id": mid, "likes": likes, "liked": liked}
+        except Exception as e:
+            logger.error(f"Failed to toggle like for {message_id}: {e}")
+            return {"message_id": mid, "likes": 0, "liked": False}
+
+    def get_media_comments(self, message_id: int, limit: int = 100) -> List[Dict]:
+        """Fetch real persisted comments for a media item (newest first)."""
+        mid = int(message_id)
+        try:
+            with self._get_conn() as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    '''
+                    SELECT id, message_id, visitor_id, author_name, content, created_at
+                    FROM media_comments
+                    WHERE message_id = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    ''',
+                    (mid, limit),
+                ).fetchall()
+                return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"Failed to load comments for {message_id}: {e}")
+            return []
+
+    def add_media_comment(
+        self,
+        message_id: int,
+        visitor_id: str,
+        author_name: str,
+        content: str,
+    ) -> Optional[Dict]:
+        """Insert a real comment for a media item and return the created row."""
+        mid = int(message_id)
+        vid = (visitor_id or "anonymous").strip()[:128]
+        author = (author_name or "Anonymous").strip()[:60] or "Anonymous"
+        text = (content or "").strip()[:1000]
+        if not text:
+            return None
+        try:
+            with self._get_conn() as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.execute(
+                    '''
+                    INSERT INTO media_comments (message_id, visitor_id, author_name, content)
+                    VALUES (?, ?, ?, ?)
+                    ''',
+                    (mid, vid, author, text),
+                )
+                row = conn.execute(
+                    '''
+                    SELECT id, message_id, visitor_id, author_name, content, created_at
+                    FROM media_comments
+                    WHERE id = ?
+                    ''',
+                    (cursor.lastrowid,),
+                ).fetchone()
+                return dict(row) if row else None
+        except Exception as e:
+            logger.error(f"Failed to add comment for {message_id}: {e}")
+            return None
+
+    def delete_media_comment(self, comment_id: int, visitor_id: str) -> bool:
+        """Delete a comment if owned by the requesting visitor_id."""
+        vid = (visitor_id or "").strip()[:128]
+        if not vid:
+            return False
+        try:
+            with self._get_conn() as conn:
+                cursor = conn.execute(
+                    "DELETE FROM media_comments WHERE id = ? AND visitor_id = ?",
+                    (int(comment_id), vid),
+                )
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Failed to delete comment {comment_id}: {e}")
+            return False
+
+    def get_media_engagement(self, message_id: int, visitor_id: Optional[str] = None) -> Dict:
+        """Return real views, likes, liked status, and comments_count for a single item."""
+        res = self.get_bulk_media_engagement([int(message_id)], visitor_id=visitor_id)
+        return res.get(int(message_id), {"views": 0, "likes": 0, "liked": False, "comments_count": 0})
+
+    def get_bulk_media_engagement(
+        self,
+        message_ids: List[int],
+        visitor_id: Optional[str] = None,
+    ) -> Dict[int, Dict]:
+        """Batch-fetch real views, likes, liked state, and comments_count for many items."""
+        if not message_ids:
+            return {}
+        unique_ids = list({int(mid) for mid in message_ids if mid is not None})
+        if not unique_ids:
+            return {}
+
+        stats: Dict[int, Dict] = {
+            mid: {"views": 0, "likes": 0, "liked": False, "comments_count": 0}
+            for mid in unique_ids
+        }
+        placeholders = ",".join("?" for _ in unique_ids)
+        try:
+            with self._get_conn() as conn:
+                for mid, views in conn.execute(
+                    f"SELECT message_id, views FROM media_views WHERE message_id IN ({placeholders})",
+                    unique_ids,
+                ):
+                    if mid in stats:
+                        stats[mid]["views"] = int(views or 0)
+
+                for mid, likes in conn.execute(
+                    f"SELECT message_id, COUNT(*) FROM media_likes WHERE message_id IN ({placeholders}) GROUP BY message_id",
+                    unique_ids,
+                ):
+                    if mid in stats:
+                        stats[mid]["likes"] = int(likes or 0)
+
+                for mid, cnt in conn.execute(
+                    f"SELECT message_id, COUNT(*) FROM media_comments WHERE message_id IN ({placeholders}) GROUP BY message_id",
+                    unique_ids,
+                ):
+                    if mid in stats:
+                        stats[mid]["comments_count"] = int(cnt or 0)
+
+                if visitor_id:
+                    vid = visitor_id.strip()[:128]
+                    for (mid,) in conn.execute(
+                        f"SELECT message_id FROM media_likes WHERE visitor_id = ? AND message_id IN ({placeholders})",
+                        [vid, *unique_ids],
+                    ):
+                        if mid in stats:
+                            stats[mid]["liked"] = True
+        except Exception as e:
+            logger.error(f"Failed to fetch bulk media engagement: {e}")
+
+        return stats
+
+    def get_known_user_ids(self, limit: int = 25) -> List[int]:
+        """Return distinct Telegram user IDs that have interacted with the bot."""
+        seen: set[int] = set()
+        result: List[int] = []
+        try:
+            with self._get_conn() as conn:
+                for table in ("user_settings", "download_history", "download_queue"):
+                    for (uid,) in conn.execute(
+                        f"SELECT DISTINCT user_id FROM {table} WHERE user_id > 0 LIMIT ?",
+                        (limit,),
+                    ):
+                        uid_int = int(uid)
+                        if uid_int not in seen:
+                            seen.add(uid_int)
+                            result.append(uid_int)
+                            if len(result) >= limit:
+                                return result
+        except Exception as e:
+            logger.debug(f"Failed to fetch known user IDs: {e}")
+        return result
+
+    def get_all_engagement_totals(self) -> Dict[str, int]:
+        """Return total views, likes, and comments across all media (with fast 3s TTL cache)."""
+        now = time.monotonic()
+        if self._totals_cache and (now - self._totals_cache[0]) < 3.0:
+            return dict(self._totals_cache[1])
+        try:
+            with self._get_conn() as conn:
+                views = conn.execute("SELECT COALESCE(SUM(views), 0) FROM media_views").fetchone()[0]
+                likes = conn.execute("SELECT COUNT(*) FROM media_likes").fetchone()[0]
+                comments = conn.execute("SELECT COUNT(*) FROM media_comments").fetchone()[0]
+                res = {
+                    "total_views": int(views or 0),
+                    "total_likes": int(likes or 0),
+                    "total_comments": int(comments or 0),
+                }
+                self._totals_cache = (now, res)
+                return dict(res)
+        except Exception as e:
+            logger.error(f"Failed to fetch engagement totals: {e}")
+            return {"total_views": 0, "total_likes": 0, "total_comments": 0}
 
 
 # Global database instance

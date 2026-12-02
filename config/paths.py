@@ -4,15 +4,27 @@ Path management and directory setup
 
 import os
 import re
+from pathlib import Path
+
+from .config_loader import PROJECT_ROOT
+
+
+def _resolve_project_path(env_key: str, default_relative: str) -> str:
+    raw = os.getenv(env_key, "").strip() or default_relative
+    p = Path(raw)
+    if not p.is_absolute():
+        p = PROJECT_ROOT / p
+    return str(p)
+
 
 # ==================== BASE PATH CONSTANTS ====================
 
-DOWNLOAD_FOLDER = os.path.join(os.getcwd(), "media", "videos")
-IMAGES_FOLDER = os.path.join(os.getcwd(), "media", "images")
-THUMBNAILS_FOLDER = os.path.join(os.getcwd(), "media", "thumbnails")
-DATA_FOLDER = os.path.join(os.getcwd(), "data")
-LOG_FILE = os.path.join(DATA_FOLDER, "download_log.log")
-UPLOAD_LOG_FILE = os.path.join(DATA_FOLDER, "upload_history.log")
+DOWNLOAD_FOLDER = _resolve_project_path("DOWNLOAD_FOLDER", "media/videos")
+IMAGES_FOLDER = _resolve_project_path("IMAGES_FOLDER", "media/images")
+THUMBNAILS_FOLDER = _resolve_project_path("THUMBNAILS_FOLDER", "media/thumbnails")
+DATA_FOLDER = _resolve_project_path("DATA_FOLDER", "data")
+LOG_FILE = _resolve_project_path("LOG_FILE", "data/download_log.log")
+UPLOAD_LOG_FILE = _resolve_project_path("UPLOAD_LOG_FILE", "data/upload_history.log")
 
 # ==================== PLATFORM FOLDER MAP ====================
 # Maps a platform key -> subfolder name
